@@ -169,6 +169,7 @@ export default {
     batchImage: 'Batch Images',
     usage: 'Usage',
     usageHub: 'Usage Hub',
+    teamQuota: 'Team Quota',
     redeem: 'Redeem',
     affiliate: 'Affiliate Rebates',
     affiliateManagement: 'Affiliate Rebates',

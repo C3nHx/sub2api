@@ -90,6 +90,18 @@ func RegisterUserRoutes(
 					usageHub.GET("/preview-auth-files", h.UsageHub.PreviewMyAuthFiles)
 				}
 			}
+
+			// 车队额度（原生额度看板、滚动纪元拟合、P2P 赠送/借调与闲置共享）
+			if h.TeamQuota != nil {
+				teamQuota := user.Group("/team-quota")
+				{
+					teamQuota.GET("/overview", h.TeamQuota.GetOverview)
+					teamQuota.POST("/refresh", h.TeamQuota.Refresh)
+					teamQuota.POST("/transfers", h.TeamQuota.CreateTransfer)
+					teamQuota.POST("/transfers/:id/respond", h.TeamQuota.RespondTransfer)
+					teamQuota.PUT("/share-preference", h.TeamQuota.UpdateSharePreference)
+				}
+			}
 		}
 
 		// API Key管理

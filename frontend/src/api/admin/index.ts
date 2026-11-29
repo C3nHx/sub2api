@@ -37,6 +37,7 @@ import adminComplianceAPI from './compliance'
 import auditAPI from './audit'
 import pluginsAPI from './plugins'
 import usageHubAPI from './usageHub'
+import adminTeamQuotaAPI from './teamQuota'
 
 /**
  * Unified admin API object for convenient access
@@ -75,7 +76,8 @@ export const adminAPI = {
   compliance: adminComplianceAPI,
   audit: auditAPI,
   plugins: pluginsAPI,
-  usageHub: usageHubAPI
+  usageHub: usageHubAPI,
+  teamQuota: adminTeamQuotaAPI
 }
 
 export {
@@ -112,7 +114,8 @@ export {
   adminComplianceAPI,
   auditAPI,
   pluginsAPI,
-  usageHubAPI
+  usageHubAPI,
+  adminTeamQuotaAPI
 }
 
 export default adminAPI

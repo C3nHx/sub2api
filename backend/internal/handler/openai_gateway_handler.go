@@ -46,6 +46,7 @@ type OpenAIGatewayHandler struct {
 	contentModerationService   *service.ContentModerationService
 	securityAuditCoordinator   *securityaudit.Coordinator
 	grokMediaEligibilityProber grokMediaEligibilityProber
+	teamQuotaService           *service.TeamQuotaService
 	opsService                 *service.OpsService
 	concurrencyHelper          *ConcurrencyHelper
 	imageLimiter               *imageConcurrencyLimiter
@@ -628,6 +629,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			c.Header("Retry-After", strconv.Itoa(retryAfter))
 		}
 		h.handleStreamingAwareError(c, status, code, message, streamStarted)
+		return
+	}
+	if h.checkTeamQuotaAdmission(c, reqLog, apiKey, subject, reqModel, false, streamStarted) {
 		return
 	}
 
@@ -1297,6 +1301,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			c.Header("Retry-After", strconv.Itoa(retryAfter))
 		}
 		h.anthropicStreamingAwareError(c, status, code, message, streamStarted)
+		return
+	}
+	if h.checkTeamQuotaAdmission(c, reqLog, apiKey, subject, reqModel, true, streamStarted) {
 		return
 	}
 
@@ -2675,6 +2682,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	if decision := h.checkSecurityAuditStage(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, reqModel, firstMessage, "first_turn"); decision != nil && !decision.AllowNextStage {
 		writeSecurityAuditWSError(ctx, wsConn, decision)
 		closeOpenAIClientWS(wsConn, securityAuditWSCloseStatus(decision), securityAuditWSCloseReason(decision))
+		return
+	}
+	if h.checkTeamQuotaAdmissionWS(c, wsConn, reqLog, apiKey, subject, reqModel) {
 		return
 	}
 

@@ -870,6 +870,18 @@ func ProvideUsageHubService(
 	return NewUsageHubService(settingRepo, accountRepo, quotaService).WithUserHub(userHubRepo, encryptor)
 }
 
+// ProvideTeamQuotaService 创建并启动内生车队额度服务（实时采样 + 滚动拟合 + 网关准入）。
+func ProvideTeamQuotaService(
+	settingRepo SettingRepository,
+	accountRepo AccountRepository,
+	quotaService *OpenAIQuotaService,
+	repo TeamQuotaRepository,
+) *TeamQuotaService {
+	svc := NewTeamQuotaService(settingRepo, accountRepo, quotaService, repo)
+	svc.Start()
+	return svc
+}
+
 // ProviderSet is the Wire provider set for all services
 var ProviderSet = wire.NewSet(
 	// Core services
@@ -1007,6 +1019,7 @@ var ProviderSet = wire.NewSet(
 	NewUsageBillingLaneCombiner,
 	ProvideUsageBillingRepository,
 	ProvideUsageHubService,
+	ProvideTeamQuotaService,
 )
 
 // ProvideUsageBillingRepository 以按用户合并结算的通道作为各服务使用的计费仓储。

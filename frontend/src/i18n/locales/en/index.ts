@@ -1,6 +1,7 @@
 import adminAccessKeys from './adminAccessKeys'
 import mcp from './mcp'
 import usageHub from './usageHub'
+import teamQuota from './teamQuota'
 import landing from './landing'
 import common from './common'
 import dashboard from './dashboard'
@@ -13,6 +14,7 @@ export default {
   adminAccessKeys,
   mcp,
   usageHub,
+  teamQuota,
   ...landing,
   ...common,
   ...dashboard,

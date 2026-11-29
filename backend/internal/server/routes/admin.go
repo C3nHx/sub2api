@@ -99,6 +99,9 @@ func RegisterAdminRoutes(
 		// 用量 Hub（CLIProxyAPI 兼容，全站 Codex OAuth 额度总览）
 		registerUsageHubRoutes(admin, h, stepUpAuth)
 
+		// 车队额度（渐进式限额策略、纪元管理与成员配额）
+		registerTeamQuotaRoutes(admin, h)
+
 		// 用户属性管理
 		registerUserAttributeRoutes(admin, h)
 
@@ -927,5 +930,19 @@ func channelMonitorModeV2Guard(settingService *service.SettingService) gin.Handl
 			return
 		}
 		c.Next()
+	}
+}
+
+func registerTeamQuotaRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	if h.Admin == nil || h.Admin.TeamQuota == nil {
+		return
+	}
+	teamQuota := admin.Group("/team-quota")
+	{
+		teamQuota.GET("/config", h.Admin.TeamQuota.GetConfig)
+		teamQuota.PUT("/config", h.Admin.TeamQuota.UpdateConfig)
+		teamQuota.POST("/epoch/reset", h.Admin.TeamQuota.ResetEpoch)
+		teamQuota.POST("/refresh", h.Admin.TeamQuota.Refresh)
+		teamQuota.POST("/transfers/adjust", h.Admin.TeamQuota.AdminAdjustTransfer)
 	}
 }

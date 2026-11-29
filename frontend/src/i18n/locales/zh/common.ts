@@ -169,6 +169,7 @@ export default {
     batchImage: '批量生图',
     usage: '使用记录',
     usageHub: '用量 Hub',
+    teamQuota: '车队额度',
     redeem: '兑换',
     affiliate: '邀请返利',
     affiliateManagement: '邀请返利',

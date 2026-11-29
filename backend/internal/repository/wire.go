@@ -110,6 +110,7 @@ var ProviderSet = wire.NewSet(
 	NewUserPlatformQuotaRepository,     // T14: user × platform quota
 	NewUserPlatformQuotaServiceAdapter, // T14: adapter → service.UserPlatformQuotaRepository
 	NewUserUsageHubRepository,          // 用户自助用量 Hub 配置仓储
+	NewTeamQuotaRepository,             // 车队额度与借调仓储
 
 	// Cache implementations
 	NewGatewayCache,

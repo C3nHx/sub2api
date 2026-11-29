@@ -253,6 +253,18 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/team-quota',
+    name: 'UserTeamQuota',
+    component: () => import('@/views/user/TeamQuotaView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: false,
+      title: 'Team Quota',
+      titleKey: 'teamQuota.title',
+      descriptionKey: 'teamQuota.description'
+    }
+  },
+  {
     path: '/redeem',
     name: 'Redeem',
     component: () => import('@/views/user/RedeemView.vue'),
@@ -680,6 +692,18 @@ const routes: RouteRecordRaw[] = [
       title: 'Usage Hub',
       titleKey: 'admin.usageHub.title',
       descriptionKey: 'admin.usageHub.description'
+    }
+  },
+  {
+    path: '/admin/team-quota',
+    name: 'AdminTeamQuota',
+    component: () => import('@/views/admin/TeamQuotaView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Team Quota',
+      titleKey: 'admin.teamQuota.title',
+      descriptionKey: 'admin.teamQuota.description'
     }
   },
   {

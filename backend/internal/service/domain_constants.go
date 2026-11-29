@@ -777,4 +777,7 @@ const (
 	UsageHubKeyPrefix = "hub-"
 	// UsageHubUserKeyPrefix 用户自助用量 Hub 专属只读密钥前缀。
 	UsageHubUserKeyPrefix = "hubu-"
+
+	// SettingKeyTeamQuotaConfig 车队额度全局配置（JSON）。
+	SettingKeyTeamQuotaConfig = "team_quota_config"
 )
