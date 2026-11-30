@@ -55,13 +55,15 @@ type TeamQuotaService struct {
 	quotaService *OpenAIQuotaService
 	repo         TeamQuotaRepository
 
-	mu                sync.RWMutex
-	evalCache         *teamQuotaEvalSnapshot
-	fitCache          *TeamQuotaFitReport
-	fitCacheEpochKey  string
-	fitCacheAt        time.Time
-	lastManualRefresh time.Time
-	refreshSF         singleflight.Group
+	mu                    sync.RWMutex
+	wishMu                sync.Mutex
+	evalCache             *teamQuotaEvalSnapshot
+	fitCache              *TeamQuotaFitReport
+	fitCacheEpochKey      string
+	fitCacheAt            time.Time
+	lastManualRefresh     time.Time
+	lastResetCreditsProbe time.Time
+	refreshSF             singleflight.Group
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -167,15 +169,16 @@ func (s *TeamQuotaService) safePollOnce() {
 	}
 
 	view := buildTeamQuotaAccountView(acc, s.now())
-	// 若快照陈旧超过阈值，尝试主动只读探测一次 /backend-api/wham/usage
-	stale := view.UpdatedAt == nil || s.now().Sub(*view.UpdatedAt) >= teamQuotaAutoProbeStaleThreshold
-	if stale && s.quotaService != nil {
+	// 若快照陈旧超过阈值，或可用重置卡尚未拉取/超过 30 分钟未更新，主动只读探测一次 /wham/usage + reset-credits
+	now := s.now()
+	s.mu.RLock()
+	resetCreditsStale := view.ResetCredits == nil || s.lastResetCreditsProbe.IsZero() || now.Sub(s.lastResetCreditsProbe) >= teamQuotaResetCreditsProbeInterval
+	s.mu.RUnlock()
+	stale := view.UpdatedAt == nil || now.Sub(*view.UpdatedAt) >= teamQuotaAutoProbeStaleThreshold
+	if (stale || resetCreditsStale) && s.quotaService != nil {
 		if usage, qErr := s.quotaService.QueryUsage(ctx, acc.ID); qErr == nil && usage != nil {
-			if updates := buildOpenAIAutoResetUsageUpdates(usage, s.now()); len(updates) > 0 {
-				_ = s.accountRepo.UpdateExtra(ctx, acc.ID, updates)
-				mergeAccountExtra(acc, updates)
-				view = buildTeamQuotaAccountView(acc, s.now())
-			}
+			s.persistQuotaUsageSnapshot(ctx, acc, usage, now)
+			view = buildTeamQuotaAccountView(acc, now)
 		}
 	}
 	s.recordSampleFromAccountView(ctx, &cfg, view)
@@ -370,10 +373,7 @@ func (s *TeamQuotaService) RefreshNow(ctx context.Context, userID int64, isAdmin
 			now := s.now()
 			if s.quotaService != nil {
 				if usage, qErr := s.quotaService.QueryUsage(ctx, acc.ID); qErr == nil && usage != nil {
-					if updates := buildOpenAIAutoResetUsageUpdates(usage, now); len(updates) > 0 {
-						_ = s.accountRepo.UpdateExtra(ctx, acc.ID, updates)
-						mergeAccountExtra(acc, updates)
-					}
+					s.persistQuotaUsageSnapshot(ctx, acc, usage, now)
 				}
 			}
 			view := buildTeamQuotaAccountView(acc, now)
@@ -503,8 +503,13 @@ func (s *TeamQuotaService) CheckRequestAdmission(ctx context.Context, userID int
 	return &TeamQuotaDecision{Allowed: true, Mode: cfg.Mode}, nil
 }
 
-// GetOverview 返回用户端完整的「车队额度」总览响应（自动处理成员邮箱隐私脱敏）。
+// GetOverview 返回用户端完整的「车队额度」总览响应（默认隐藏已排除成员，自动处理邮箱隐私脱敏）。
 func (s *TeamQuotaService) GetOverview(ctx context.Context, viewerUserID int64, isAdmin bool) (*TeamQuotaOverviewResponse, error) {
+	return s.GetOverviewWithOptions(ctx, viewerUserID, isAdmin, false)
+}
+
+// GetOverviewWithOptions 支持管理员按需展示被排除成员。
+func (s *TeamQuotaService) GetOverviewWithOptions(ctx context.Context, viewerUserID int64, isAdmin bool, includeExcluded bool) (*TeamQuotaOverviewResponse, error) {
 	cfg := s.loadConfig(ctx)
 	if !cfg.Enabled && !isAdmin {
 		return nil, ErrTeamQuotaDisabled
@@ -515,23 +520,35 @@ func (s *TeamQuotaService) GetOverview(ctx context.Context, viewerUserID int64, 
 	}
 
 	showEmails := isAdmin || cfg.ShowMemberEmails
+	showExcluded := isAdmin && includeExcluded
 	labelByID := make(map[int64]string, len(snap.MembersOrdered))
 	members := make([]TeamQuotaMemberRow, 0, len(snap.MembersOrdered))
 	var me *TeamQuotaMemberRow
+	excludedHidden := 0
 
 	aliasSeq := 0
 	for _, row := range snap.MembersOrdered {
-		aliasSeq++
 		cloned := row
 		cloned.IsMe = row.UserID == viewerUserID
+		if !cloned.Excluded {
+			aliasSeq++
+		}
 		if !showEmails && !cloned.IsMe {
-			cloned.DisplayName = fmt.Sprintf("成员 #%d", aliasSeq)
+			if cloned.Excluded {
+				cloned.DisplayName = "非车队账号"
+			} else {
+				cloned.DisplayName = fmt.Sprintf("成员 #%d", aliasSeq)
+			}
 			cloned.Email = ""
 		}
 		labelByID[cloned.UserID] = cloned.DisplayName
 		if cloned.IsMe {
 			copyRow := cloned
 			me = &copyRow
+		}
+		if cloned.Excluded && !showExcluded {
+			excludedHidden++
+			continue
 		}
 		members = append(members, cloned)
 	}
@@ -564,6 +581,11 @@ func (s *TeamQuotaService) GetOverview(ctx context.Context, viewerUserID int64, 
 	}
 
 	tailGuardActive := cfg.Mode == TeamQuotaModeTailGuard && snap.Account != nil && snap.Account.Used7dPercent >= cfg.TailGuardThresholdPct
+	cycleKey := ""
+	if snap.Account != nil {
+		cycleKey = snap.Account.CycleKey
+	}
+	resetWish := s.loadResetWishState(ctx, cycleKey, viewerUserID)
 
 	return &TeamQuotaOverviewResponse{
 		Enabled:                cfg.Enabled,
@@ -574,8 +596,10 @@ func (s *TeamQuotaService) GetOverview(ctx context.Context, viewerUserID int64, 
 		MaxBorrowAdvancePct:    cfg.MaxBorrowAdvancePct,
 		IsAdmin:                isAdmin,
 		Account:                snap.Account,
+		ResetWish:              resetWish,
 		Me:                     me,
 		Members:                members,
+		ExcludedHiddenCount:    excludedHidden,
 		IdlePool:               snap.IdlePool,
 		PendingIncoming:        pendingIncoming,
 		Transfers:              allTransfers,
@@ -1376,12 +1400,14 @@ func buildTeamQuotaAccountView(account *Account, now time.Time) *TeamQuotaAccoun
 	applyExtraToUsage(usage, account.Extra, now)
 
 	view := &TeamQuotaAccountView{
-		ID:          account.ID,
-		Name:        usageHubFirstNonEmpty(account.Name, identity.Email, fmt.Sprintf("OpenAI #%d", account.ID)),
-		PlanType:    identity.PlanType,
-		Status:      account.Status,
-		Schedulable: account.Schedulable,
-		UpdatedAt:   usage.UpdatedAt,
+		ID:           account.ID,
+		Name:         usageHubFirstNonEmpty(account.Name, identity.Email, fmt.Sprintf("OpenAI #%d", account.ID)),
+		PlanType:     identity.PlanType,
+		Status:       account.Status,
+		Schedulable:  account.Schedulable,
+		ResetCredits: sortResetCreditsAscending(extractOpenAIResetCreditsFromExtra(account.Extra)),
+		Credits:      extractOpenAICreditsFromExtra(account.Extra),
+		UpdatedAt:    usage.UpdatedAt,
 	}
 
 	// 提取 7d 窗口并校验 window_minutes，防御 24h (1440m) 图片桥窗口误写
@@ -1397,12 +1423,15 @@ func buildTeamQuotaAccountView(account *Account, now time.Time) *TeamQuotaAccoun
 
 	if usage.SevenDay != nil && view.Window7dValid {
 		view.Used7dPercent = teamQuotaRoundTo(usage.SevenDay.Utilization, 2)
+		view.Remaining7dPercent = clampPercentRemaining(view.Used7dPercent)
 		view.Reset7dAt = usage.SevenDay.ResetsAt
 		view.Remaining7dSeconds = int64(usage.SevenDay.RemainingSeconds)
 		if view.Reset7dAt != nil {
 			view.CycleKey = BuildTeamQuotaCycleKey(*view.Reset7dAt)
 			view.CycleStartedAt = EstimateCycleStart(*view.Reset7dAt, now)
 		}
+	} else {
+		view.Remaining7dPercent = 100.0
 	}
 	if view.CycleKey == "" {
 		// 尚无上游 7d 重置时间时，按自然周一零点（UTC）构造回退周期，避免页面空白
@@ -1418,8 +1447,11 @@ func buildTeamQuotaAccountView(account *Account, now time.Time) *TeamQuotaAccoun
 	if usage.FiveHour != nil && (win5h > 0 && win5h <= 360) && !usage.FiveHour.UtilizationUnknown {
 		view.FiveHourActive = true
 		view.Used5hPercent = teamQuotaRoundTo(usage.FiveHour.Utilization, 2)
+		view.Remaining5hPercent = clampPercentRemaining(view.Used5hPercent)
 		view.Reset5hAt = usage.FiveHour.ResetsAt
 		view.Remaining5hSeconds = int64(usage.FiveHour.RemainingSeconds)
+	} else {
+		view.Remaining5hPercent = 100.0
 	}
 
 	return view

@@ -70,6 +70,7 @@ type memTeamQuotaRepo struct {
 	samples        []TeamQuotaSample
 	users          []TeamQuotaMemberUser
 	usage          []TeamQuotaUserModelUsage
+	trendBuckets   []TeamQuotaTrendBucketRow
 	intervalSpends map[string][]TeamQuotaIntervalModelSpend
 	transfers      []TeamQuotaTransfer
 	prefs          map[int64]TeamQuotaMemberPref
@@ -142,6 +143,10 @@ func (r *memTeamQuotaRepo) ListActiveUsers(_ context.Context) ([]TeamQuotaMember
 
 func (r *memTeamQuotaRepo) QueryUserModelUsage(_ context.Context, _ int64, _, _ time.Time) ([]TeamQuotaUserModelUsage, error) {
 	return r.usage, nil
+}
+
+func (r *memTeamQuotaRepo) QueryUserTrendBuckets(_ context.Context, _ int64, _, _ time.Time, _ string) ([]TeamQuotaTrendBucketRow, error) {
+	return r.trendBuckets, nil
 }
 
 func (r *memTeamQuotaRepo) QueryIntervalModelSpend(_ context.Context, _ int64, from, to time.Time) ([]TeamQuotaIntervalModelSpend, error) {
@@ -462,4 +467,153 @@ func TestTeamQuotaProgressiveModesTransfersAndAutoRepay(t *testing.T) {
 
 	// 确认 math 包被有效使用且无 NaN
 	require.False(t, math.IsNaN(byUID[1].EffectiveLimitPct))
+}
+
+func TestTeamQuotaResetCreditsWishAnalyticsAndExcludedHiding(t *testing.T) {
+	ctx := context.Background()
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		loc = time.FixedZone("CST", 8*3600)
+	}
+	now := time.Date(2026, 12, 3, 14, 30, 0, 0, loc).UTC()
+	resetAt := time.Date(2026, 12, 6, 3, 0, 0, 0, time.UTC)
+
+	users := []TeamQuotaMemberUser{
+		{ID: 1, Email: "alice@example.com", Username: "Alice", Role: RoleAdmin, Status: StatusActive},
+		{ID: 2, Email: "bob@example.com", Username: "Bob", Role: RoleUser, Status: StatusActive},
+		{ID: 9, Email: "bot@example.com", Username: "BotAccount", Role: RoleUser, Status: StatusActive},
+	}
+
+	accRepo := &memTeamQuotaAccountRepo{
+		accounts: []Account{
+			{
+				ID:          17,
+				Name:        "Pro 100",
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeOAuth,
+				Status:      StatusActive,
+				Schedulable: true,
+				Extra: map[string]any{
+					"chatgpt_plan_type":       "pro",
+					"codex_7d_used_percent":   34.5,
+					"codex_7d_window_minutes": 10080,
+					"codex_7d_reset_at":       resetAt.Format(time.RFC3339),
+					"codex_usage_updated_at":  now.Format(time.RFC3339),
+					"codex_reset_credit_snapshot": map[string]any{
+						"available_count": 2,
+						"credits": []map[string]any{
+							{"expires_at": "2026-12-20T00:00:00Z"},
+							{"expires_at": "2026-12-08T00:00:00Z"},
+						},
+					},
+					"codex_credits_snapshot": map[string]any{
+						"credits": map[string]any{
+							"has_credits": true,
+							"unlimited":   false,
+							"balance":     "45822.47",
+						},
+						"fetched_at": now.Unix(),
+					},
+				},
+			},
+		},
+	}
+	settingRepo := newMemTeamQuotaSettingRepo()
+	repo := newMemTeamQuotaRepo(users)
+	repo.usage = []TeamQuotaUserModelUsage{
+		{UserID: 1, Model: "gpt-6.2-astra", Requests: 20, Tokens: 2_000_000, TotalCost: 120.0, ActualCost: 120.0},
+		{UserID: 2, Model: "gpt-6-luna", Requests: 10, Tokens: 500_000, TotalCost: 10.0, ActualCost: 10.0},
+		{UserID: 9, Model: "gpt-6.2-astra", Requests: 50, Tokens: 5_000_000, TotalCost: 300.0, ActualCost: 300.0},
+	}
+	hour1 := time.Date(2026, 12, 3, 12, 0, 0, 0, loc).UTC()
+	hour2 := time.Date(2026, 12, 3, 13, 0, 0, 0, loc).UTC()
+	repo.trendBuckets = []TeamQuotaTrendBucketRow{
+		{Bucket: hour1, UserID: 1, Tokens: 1_200_000, TotalCost: 72.0},
+		{Bucket: hour2, UserID: 1, Tokens: 800_000, TotalCost: 48.0},
+		{Bucket: hour2, UserID: 2, Tokens: 500_000, TotalCost: 10.0},
+		{Bucket: hour2, UserID: 9, Tokens: 5_000_000, TotalCost: 300.0},
+	}
+
+	svc := NewTeamQuotaService(settingRepo, accRepo, nil, repo)
+	svc.nowFn = func() time.Time { return now }
+
+	// 1. 排除账号 9（非车队成员）
+	_, err = svc.UpdateAdminConfig(ctx, 1, UpdateTeamQuotaConfigInput{
+		ExcludedUserIDs: []int64{9},
+	})
+	require.NoError(t, err)
+
+	// 2. 验证重置卡升序排序、附加积分、剩余百分比及默认隐藏排除账号
+	ovUser, err := svc.GetOverviewWithOptions(ctx, 2, false, true) // 普通用户传 includeExcluded 也不能看到排除账号
+	require.NoError(t, err)
+	require.NotNil(t, ovUser.Account)
+	require.InDelta(t, 65.5, ovUser.Account.Remaining7dPercent, 0.01)
+	require.NotNil(t, ovUser.Account.ResetCredits)
+	require.Equal(t, 2, ovUser.Account.ResetCredits.AvailableCount)
+	require.Len(t, ovUser.Account.ResetCredits.Credits, 2)
+	require.Equal(t, "2026-12-08T00:00:00Z", ovUser.Account.ResetCredits.Credits[0].ExpiresAt)
+	require.Equal(t, "2026-12-20T00:00:00Z", ovUser.Account.ResetCredits.Credits[1].ExpiresAt)
+	require.NotNil(t, ovUser.Account.Credits)
+	require.NotNil(t, ovUser.Account.Credits.Balance)
+	require.Equal(t, "45822.47", *ovUser.Account.Credits.Balance)
+	require.Equal(t, 1, ovUser.ExcludedHiddenCount)
+	require.Len(t, ovUser.Members, 2)
+
+	// 管理员显式开启 includeExcluded=true 可看到排除账号
+	ovAdminShow, err := svc.GetOverviewWithOptions(ctx, 1, true, true)
+	require.NoError(t, err)
+	require.Equal(t, 0, ovAdminShow.ExcludedHiddenCount)
+	require.Len(t, ovAdminShow.Members, 3)
+
+	// 3. 验证「祈愿重置」计数累加与跨周期自动归零
+	w1, err := svc.RecordResetWish(ctx, 2, false)
+	require.NoError(t, err)
+	require.Equal(t, 1, w1.Count)
+	require.True(t, w1.MyWished)
+
+	w2, err := svc.RecordResetWish(ctx, 1, true)
+	require.NoError(t, err)
+	require.Equal(t, 2, w2.Count)
+
+	ovAfterWish, err := svc.GetOverview(ctx, 2, false)
+	require.NoError(t, err)
+	require.Equal(t, 2, ovAfterWish.ResetWish.Count)
+	require.True(t, ovAfterWish.ResetWish.MyWished)
+
+	// 4. 验证多时间窗用量分析（1d / 7d），排除账号不计入汇总与趋势图
+	win1d, err := svc.GetUsageWindow(ctx, 2, false, "1d", false)
+	require.NoError(t, err)
+	require.Equal(t, TeamQuotaUsageWindow1d, win1d.Window)
+	require.Equal(t, "hour", win1d.Trend.Granularity)
+	require.Equal(t, 15, len(win1d.Trend.Buckets)) // 00:00 ~ 14:00 共 15 个小时桶
+	require.Equal(t, 2, win1d.Summary.ActiveUsers)
+	require.Equal(t, 2, win1d.Summary.TotalUsers)
+	require.Equal(t, int64(30), win1d.Summary.Requests)
+	require.Equal(t, int64(2_500_000), win1d.Summary.Tokens)
+	require.InDelta(t, 130.0, win1d.Summary.StandardCost, 0.01)
+	require.InDelta(t, 52.0, win1d.Summary.CostPerMillionTokens, 0.01) // $130 / 2.5M = $52/1M
+	require.Equal(t, 1, win1d.ExcludedHiddenCount)
+	require.Len(t, win1d.Trend.Series, 2) // 不含被排除的 user 9
+	require.Equal(t, int64(1), win1d.Trend.Series[0].UserID)
+
+	win7d, err := svc.GetUsageWindow(ctx, 1, true, "7d", true)
+	require.NoError(t, err)
+	require.Equal(t, TeamQuotaUsageWindow7d, win7d.Window)
+	require.Equal(t, "day", win7d.Trend.Granularity)
+	require.Equal(t, 7, len(win7d.Trend.Buckets))
+	require.Equal(t, 0, win7d.ExcludedHiddenCount)
+	require.Equal(t, 3, win7d.Summary.TotalUsers)
+
+	// 5. 推进至下个 7d 周期，祈愿重置计数自动归零
+	nextReset := resetAt.Add(7 * 24 * time.Hour)
+	nowNext := resetAt.Add(2 * time.Hour)
+	svc.nowFn = func() time.Time { return nowNext }
+	accRepo.accounts[0].Extra["codex_7d_reset_at"] = nextReset.Format(time.RFC3339)
+	accRepo.accounts[0].Extra["codex_usage_updated_at"] = nowNext.Format(time.RFC3339)
+	svc.invalidateCaches()
+
+	ovNext, err := svc.GetOverview(ctx, 2, false)
+	require.NoError(t, err)
+	require.Equal(t, 0, ovNext.ResetWish.Count)
+	require.False(t, ovNext.ResetWish.MyWished)
 }

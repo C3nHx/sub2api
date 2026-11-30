@@ -463,24 +463,132 @@ type TeamQuotaFitReport struct {
 
 // TeamQuotaAccountView 看板顶部主账号实时状态。
 type TeamQuotaAccountView struct {
-	ID                 int64      `json:"id"`
-	Name               string     `json:"name"`
-	PlanType           string     `json:"plan_type"`
-	Status             string     `json:"status"`
-	Schedulable        bool       `json:"schedulable"`
-	Used7dPercent      float64    `json:"used_7d_percent"`
-	Reset7dAt          *time.Time `json:"reset_7d_at,omitempty"`
-	Remaining7dSeconds int64      `json:"remaining_7d_seconds"`
-	Window7dMinutes    int        `json:"window_7d_minutes"`
-	Window7dValid      bool       `json:"window_7d_valid"`
-	FiveHourActive     bool       `json:"five_hour_active"`
-	Used5hPercent      float64    `json:"used_5h_percent"`
-	Reset5hAt          *time.Time `json:"reset_5h_at,omitempty"`
-	Remaining5hSeconds int64      `json:"remaining_5h_seconds"`
-	Window5hMinutes    int        `json:"window_5h_minutes"`
-	UpdatedAt          *time.Time `json:"updated_at,omitempty"`
-	CycleKey           string     `json:"cycle_key"`
-	CycleStartedAt     time.Time  `json:"cycle_started_at"`
+	ID                 int64                        `json:"id"`
+	Name               string                       `json:"name"`
+	PlanType           string                       `json:"plan_type"`
+	Status             string                       `json:"status"`
+	Schedulable        bool                         `json:"schedulable"`
+	Used7dPercent      float64                      `json:"used_7d_percent"`
+	Remaining7dPercent float64                      `json:"remaining_7d_percent"`
+	Reset7dAt          *time.Time                   `json:"reset_7d_at,omitempty"`
+	Remaining7dSeconds int64                        `json:"remaining_7d_seconds"`
+	Window7dMinutes    int                          `json:"window_7d_minutes"`
+	Window7dValid      bool                         `json:"window_7d_valid"`
+	FiveHourActive     bool                         `json:"five_hour_active"`
+	Used5hPercent      float64                      `json:"used_5h_percent"`
+	Remaining5hPercent float64                      `json:"remaining_5h_percent"`
+	Reset5hAt          *time.Time                   `json:"reset_5h_at,omitempty"`
+	Remaining5hSeconds int64                        `json:"remaining_5h_seconds"`
+	Window5hMinutes    int                          `json:"window_5h_minutes"`
+	ResetCredits       *OpenAIRateLimitResetCredits `json:"reset_credits,omitempty"`
+	Credits            *OpenAICredits               `json:"credits,omitempty"`
+	UpdatedAt          *time.Time                   `json:"updated_at,omitempty"`
+	CycleKey           string                       `json:"cycle_key"`
+	CycleStartedAt     time.Time                    `json:"cycle_started_at"`
+}
+
+// TeamQuotaResetWishState 本周期祈愿重置计数器（仅表达重置意愿，不消耗重置卡）。
+type TeamQuotaResetWishState struct {
+	CycleKey  string     `json:"cycle_key"`
+	Count     int        `json:"count"`
+	MyWished  bool       `json:"my_wished"`
+	UpdatedAt *time.Time `json:"updated_at,omitempty"`
+}
+
+// TeamQuotaUsageWindow 用量分析时间窗口枚举。
+type TeamQuotaUsageWindow string
+
+const (
+	TeamQuotaUsageWindowReset TeamQuotaUsageWindow = "reset" // 当前 7d 重置周期
+	TeamQuotaUsageWindow1d    TeamQuotaUsageWindow = "1d"    // 今日（北京时间 00:00 起）
+	TeamQuotaUsageWindow24h   TeamQuotaUsageWindow = "24h"   // 近 24 小时
+	TeamQuotaUsageWindow7d    TeamQuotaUsageWindow = "7d"    // 近 7 天
+	TeamQuotaUsageWindow30d   TeamQuotaUsageWindow = "30d"   // 近 30 天
+)
+
+// TeamQuotaTrendBucketRow 数据库按时间桶 × 用户聚合的用量行。
+type TeamQuotaTrendBucketRow struct {
+	Bucket    time.Time
+	UserID    int64
+	Tokens    int64
+	TotalCost float64
+}
+
+// TeamQuotaUsageSummary 选定时间窗口内的全局汇总指标。
+type TeamQuotaUsageSummary struct {
+	ActiveUsers          int     `json:"active_users"`
+	TotalUsers           int     `json:"total_users"`
+	Requests             int64   `json:"requests"`
+	Tokens               int64   `json:"tokens"`
+	StandardCost         float64 `json:"standard_cost"`
+	ActualCost           float64 `json:"actual_cost"`
+	CostPerMillionTokens float64 `json:"cost_per_million_tokens"`
+}
+
+// TeamQuotaTrendSeries 趋势图中单个成员的序列数据。
+type TeamQuotaTrendSeries struct {
+	UserID      int64     `json:"user_id"`
+	DisplayName string    `json:"display_name"`
+	Tokens      []int64   `json:"tokens"`
+	Cost        []float64 `json:"cost"`
+}
+
+// TeamQuotaTrendData Token / 费用用量趋势图载荷。
+type TeamQuotaTrendData struct {
+	Granularity string                 `json:"granularity"` // "hour" | "day"
+	Buckets     []string               `json:"buckets"`
+	Series      []TeamQuotaTrendSeries `json:"series"`
+	TotalTokens []int64                `json:"total_tokens"`
+	TotalCost   []float64              `json:"total_cost"`
+}
+
+// TeamQuotaWindowModelRow 时间窗口内单用户的分模型消耗明细。
+type TeamQuotaWindowModelRow struct {
+	Model                string  `json:"model"`
+	Requests             int64   `json:"requests"`
+	Tokens               int64   `json:"tokens"`
+	StandardCost         float64 `json:"standard_cost"`
+	ActualCost           float64 `json:"actual_cost"`
+	CostPerMillionTokens float64 `json:"cost_per_million_tokens"`
+	EstimatedPct         float64 `json:"estimated_pct"`
+	Protected            bool    `json:"protected"`
+}
+
+// TeamQuotaWindowUserRow 时间窗口内单用户的用量与配额明细行。
+type TeamQuotaWindowUserRow struct {
+	UserID               int64                     `json:"user_id"`
+	DisplayName          string                    `json:"display_name"`
+	Email                string                    `json:"email,omitempty"`
+	Role                 string                    `json:"role"`
+	IsMe                 bool                      `json:"is_me"`
+	Excluded             bool                      `json:"excluded"`
+	Requests             int64                     `json:"requests"`
+	Tokens               int64                     `json:"tokens"`
+	StandardCost         float64                   `json:"standard_cost"`
+	ActualCost           float64                   `json:"actual_cost"`
+	CostPerMillionTokens float64                   `json:"cost_per_million_tokens"`
+	BaseSharePct         float64                   `json:"base_share_pct"`
+	NetTransferPct       float64                   `json:"net_transfer_pct"`
+	LoanCarryoverPct     float64                   `json:"loan_carryover_pct"`
+	EffectiveLimitPct    float64                   `json:"effective_limit_pct"`
+	CycleUsedPct         float64                   `json:"cycle_used_pct"`
+	ShareIdleEnabled     bool                      `json:"share_idle_enabled"`
+	IsOverCap            bool                      `json:"is_over_cap"`
+	IsRestrictedNow      bool                      `json:"is_restricted_now"`
+	Models               []TeamQuotaWindowModelRow `json:"models"`
+}
+
+// TeamQuotaUsageWindowResponse /api/v1/user/team-quota/usage 响应结构。
+type TeamQuotaUsageWindowResponse struct {
+	Window              TeamQuotaUsageWindow     `json:"window"`
+	StartAt             time.Time                `json:"start_at"`
+	EndAt               time.Time                `json:"end_at"`
+	Timezone            string                   `json:"timezone"`
+	Summary             TeamQuotaUsageSummary    `json:"summary"`
+	Trend               TeamQuotaTrendData       `json:"trend"`
+	Users               []TeamQuotaWindowUserRow `json:"users"`
+	ExcludedHiddenCount int                      `json:"excluded_hidden_count"`
+	GeneratedAt         time.Time                `json:"generated_at"`
 }
 
 // TeamQuotaOverviewResponse 用户端 /api/v1/user/team-quota/overview 完整响应。
@@ -493,8 +601,10 @@ type TeamQuotaOverviewResponse struct {
 	MaxBorrowAdvancePct    float64                  `json:"max_borrow_advance_pct"`
 	IsAdmin                bool                     `json:"is_admin"`
 	Account                *TeamQuotaAccountView    `json:"account,omitempty"`
+	ResetWish              TeamQuotaResetWishState  `json:"reset_wish"`
 	Me                     *TeamQuotaMemberRow      `json:"me,omitempty"`
 	Members                []TeamQuotaMemberRow     `json:"members"`
+	ExcludedHiddenCount    int                      `json:"excluded_hidden_count"`
 	IdlePool               TeamQuotaIdlePoolSummary `json:"idle_pool"`
 	PendingIncoming        []TeamQuotaTransfer      `json:"pending_incoming"`
 	Transfers              []TeamQuotaTransfer      `json:"transfers"`
@@ -586,6 +696,7 @@ type TeamQuotaRepository interface {
 
 	ListActiveUsers(ctx context.Context) ([]TeamQuotaMemberUser, error)
 	QueryUserModelUsage(ctx context.Context, accountID int64, from, to time.Time) ([]TeamQuotaUserModelUsage, error)
+	QueryUserTrendBuckets(ctx context.Context, accountID int64, from, to time.Time, granularity string) ([]TeamQuotaTrendBucketRow, error)
 	QueryIntervalModelSpend(ctx context.Context, accountID int64, from, to time.Time) ([]TeamQuotaIntervalModelSpend, error)
 
 	ListTransfersByCycles(ctx context.Context, cycleKeys []string) ([]TeamQuotaTransfer, error)

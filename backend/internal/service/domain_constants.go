@@ -780,4 +780,6 @@ const (
 
 	// SettingKeyTeamQuotaConfig 车队额度全局配置（JSON）。
 	SettingKeyTeamQuotaConfig = "team_quota_config"
+	// SettingKeyTeamQuotaResetWish 车队重置祈愿计数器（按周期自动归零，JSON）。
+	SettingKeyTeamQuotaResetWish = "team_quota_reset_wish"
 )

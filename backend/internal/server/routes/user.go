@@ -96,7 +96,9 @@ func RegisterUserRoutes(
 				teamQuota := user.Group("/team-quota")
 				{
 					teamQuota.GET("/overview", h.TeamQuota.GetOverview)
+					teamQuota.GET("/usage", h.TeamQuota.GetUsageWindow)
 					teamQuota.POST("/refresh", h.TeamQuota.Refresh)
+					teamQuota.POST("/reset-wish", h.TeamQuota.RecordResetWish)
 					teamQuota.POST("/transfers", h.TeamQuota.CreateTransfer)
 					teamQuota.POST("/transfers/:id/respond", h.TeamQuota.RespondTransfer)
 					teamQuota.PUT("/share-preference", h.TeamQuota.UpdateSharePreference)

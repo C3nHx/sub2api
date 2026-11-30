@@ -57,11 +57,12 @@ func (s *stubTQAccountRepo) UpdateExtra(_ context.Context, _ int64, _ map[string
 }
 
 type stubTQRepo struct {
-	users     []service.TeamQuotaMemberUser
-	usage     []service.TeamQuotaUserModelUsage
-	transfers []service.TeamQuotaTransfer
-	prefs     map[int64]service.TeamQuotaMemberPref
-	nextID    int64
+	users        []service.TeamQuotaMemberUser
+	usage        []service.TeamQuotaUserModelUsage
+	trendBuckets []service.TeamQuotaTrendBucketRow
+	transfers    []service.TeamQuotaTransfer
+	prefs        map[int64]service.TeamQuotaMemberPref
+	nextID       int64
 }
 
 func (r *stubTQRepo) InsertSample(_ context.Context, _ *service.TeamQuotaSample) error { return nil }
@@ -79,6 +80,9 @@ func (r *stubTQRepo) ListActiveUsers(_ context.Context) ([]service.TeamQuotaMemb
 }
 func (r *stubTQRepo) QueryUserModelUsage(_ context.Context, _ int64, _, _ time.Time) ([]service.TeamQuotaUserModelUsage, error) {
 	return r.usage, nil
+}
+func (r *stubTQRepo) QueryUserTrendBuckets(_ context.Context, _ int64, _, _ time.Time, _ string) ([]service.TeamQuotaTrendBucketRow, error) {
+	return r.trendBuckets, nil
 }
 func (r *stubTQRepo) QueryIntervalModelSpend(_ context.Context, _ int64, _, _ time.Time) ([]service.TeamQuotaIntervalModelSpend, error) {
 	return nil, nil
@@ -163,6 +167,8 @@ func TestTeamQuotaHandlersAndGatewayGate(t *testing.T) {
 		c.Next()
 	})
 	r.GET("/api/v1/user/team-quota/overview", userH.GetOverview)
+	r.GET("/api/v1/user/team-quota/usage", userH.GetUsageWindow)
+	r.POST("/api/v1/user/team-quota/reset-wish", userH.RecordResetWish)
 	r.PUT("/api/v1/admin/team-quota/config", adminH.UpdateConfig)
 	r.POST("/api/v1/admin/team-quota/epoch/reset", adminH.ResetEpoch)
 
@@ -207,4 +213,20 @@ func TestTeamQuotaHandlersAndGatewayGate(t *testing.T) {
 	r.ServeHTTP(w3, req3)
 	require.Equal(t, http.StatusOK, w3.Code)
 	require.Contains(t, w3.Body.String(), `"current_epoch":2`)
+
+	// 5. 获取多时间窗用量分析（含汇总与趋势图载荷）
+	w4 := httptest.NewRecorder()
+	req4 := httptest.NewRequest(http.MethodGet, "/api/v1/user/team-quota/usage?window=1d", nil)
+	r.ServeHTTP(w4, req4)
+	require.Equal(t, http.StatusOK, w4.Code)
+	require.Contains(t, w4.Body.String(), `"window":"1d"`)
+	require.Contains(t, w4.Body.String(), `"cost_per_million_tokens"`)
+
+	// 6. 点击祈愿重置计数器
+	w5 := httptest.NewRecorder()
+	req5 := httptest.NewRequest(http.MethodPost, "/api/v1/user/team-quota/reset-wish", nil)
+	r.ServeHTTP(w5, req5)
+	require.Equal(t, http.StatusOK, w5.Code)
+	require.Contains(t, w5.Body.String(), `"count":1`)
+	require.Contains(t, w5.Body.String(), `"my_wished":true`)
 }

@@ -37,7 +37,38 @@ func (h *TeamQuotaHandler) GetOverview(c *gin.Context) {
 	if !ok {
 		return
 	}
-	res, err := h.teamQuotaService.GetOverview(c.Request.Context(), userID, isAdmin)
+	includeExcluded := strings.EqualFold(strings.TrimSpace(c.Query("include_excluded")), "true") || c.Query("include_excluded") == "1"
+	res, err := h.teamQuotaService.GetOverviewWithOptions(c.Request.Context(), userID, isAdmin, includeExcluded)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, res)
+}
+
+// GetUsageWindow GET /api/v1/user/team-quota/usage?window=reset|1d|24h|7d|30d
+func (h *TeamQuotaHandler) GetUsageWindow(c *gin.Context) {
+	userID, isAdmin, ok := extractTeamQuotaActor(c)
+	if !ok {
+		return
+	}
+	window := c.DefaultQuery("window", "reset")
+	includeExcluded := strings.EqualFold(strings.TrimSpace(c.Query("include_excluded")), "true") || c.Query("include_excluded") == "1"
+	res, err := h.teamQuotaService.GetUsageWindow(c.Request.Context(), userID, isAdmin, window, includeExcluded)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, res)
+}
+
+// RecordResetWish POST /api/v1/user/team-quota/reset-wish
+func (h *TeamQuotaHandler) RecordResetWish(c *gin.Context) {
+	userID, isAdmin, ok := extractTeamQuotaActor(c)
+	if !ok {
+		return
+	}
+	res, err := h.teamQuotaService.RecordResetWish(c.Request.Context(), userID, isAdmin)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

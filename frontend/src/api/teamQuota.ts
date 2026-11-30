@@ -1,5 +1,5 @@
 /**
- * 用户端「车队额度」API 模块（实时额度看板、滚动纪元拟合、P2P 赠送/借调与闲置共享）
+ * 用户端「车队额度」API 模块（实时额度看板、重置卡与祈愿计数、多时间窗用量趋势、滚动纪元拟合、P2P 赠送/借调与闲置共享）
  */
 
 import { apiClient } from './client'
@@ -7,6 +7,22 @@ import { apiClient } from './client'
 export type TeamQuotaMode = 'observe' | 'tail_guard' | 'equal'
 export type TeamQuotaTransferKind = 'gift' | 'loan'
 export type TeamQuotaTransferStatus = 'pending' | 'accepted' | 'rejected' | 'cancelled'
+export type TeamQuotaUsageWindow = 'reset' | '1d' | '24h' | '7d' | '30d'
+
+export interface TeamQuotaResetCreditDetail {
+  expires_at?: string
+}
+
+export interface TeamQuotaResetCredits {
+  available_count: number
+  credits?: TeamQuotaResetCreditDetail[]
+}
+
+export interface TeamQuotaCredits {
+  has_credits: boolean
+  unlimited: boolean
+  balance?: string | null
+}
 
 export interface TeamQuotaAccountView {
   id: number
@@ -15,18 +31,29 @@ export interface TeamQuotaAccountView {
   status: string
   schedulable: boolean
   used_7d_percent: number
+  remaining_7d_percent?: number
   reset_7d_at?: string | null
   remaining_7d_seconds: number
   window_7d_minutes: number
   window_7d_valid: boolean
   five_hour_active: boolean
   used_5h_percent: number
+  remaining_5h_percent?: number
   reset_5h_at?: string | null
   remaining_5h_seconds: number
   window_5h_minutes: number
+  reset_credits?: TeamQuotaResetCredits | null
+  credits?: TeamQuotaCredits | null
   updated_at?: string | null
   cycle_key: string
   cycle_started_at: string
+}
+
+export interface TeamQuotaResetWishState {
+  cycle_key: string
+  count: number
+  my_wished: boolean
+  updated_at?: string | null
 }
 
 export interface TeamQuotaModelBreakdown {
@@ -142,6 +169,77 @@ export interface TeamQuotaFitReport {
   computed_at: string
 }
 
+export interface TeamQuotaUsageSummary {
+  active_users: number
+  total_users: number
+  requests: number
+  tokens: number
+  standard_cost: number
+  actual_cost: number
+  cost_per_million_tokens: number
+}
+
+export interface TeamQuotaTrendSeries {
+  user_id: number
+  display_name: string
+  tokens: number[]
+  cost: number[]
+}
+
+export interface TeamQuotaTrendData {
+  granularity: 'hour' | 'day'
+  buckets: string[]
+  series: TeamQuotaTrendSeries[]
+  total_tokens: number[]
+  total_cost: number[]
+}
+
+export interface TeamQuotaWindowModelRow {
+  model: string
+  requests: number
+  tokens: number
+  standard_cost: number
+  actual_cost: number
+  cost_per_million_tokens: number
+  estimated_pct: number
+  protected: boolean
+}
+
+export interface TeamQuotaWindowUserRow {
+  user_id: number
+  display_name: string
+  email?: string
+  role: string
+  is_me: boolean
+  excluded: boolean
+  requests: number
+  tokens: number
+  standard_cost: number
+  actual_cost: number
+  cost_per_million_tokens: number
+  base_share_pct: number
+  net_transfer_pct: number
+  loan_carryover_pct: number
+  effective_limit_pct: number
+  cycle_used_pct: number
+  share_idle_enabled: boolean
+  is_over_cap: boolean
+  is_restricted_now: boolean
+  models: TeamQuotaWindowModelRow[]
+}
+
+export interface TeamQuotaUsageWindowResponse {
+  window: TeamQuotaUsageWindow
+  start_at: string
+  end_at: string
+  timezone: string
+  summary: TeamQuotaUsageSummary
+  trend: TeamQuotaTrendData
+  users: TeamQuotaWindowUserRow[]
+  excluded_hidden_count: number
+  generated_at: string
+}
+
 export interface TeamQuotaOverviewResponse {
   enabled: boolean
   mode: TeamQuotaMode
@@ -151,8 +249,10 @@ export interface TeamQuotaOverviewResponse {
   max_borrow_advance_pct: number
   is_admin: boolean
   account?: TeamQuotaAccountView | null
+  reset_wish?: TeamQuotaResetWishState | null
   me?: TeamQuotaMemberRow | null
   members: TeamQuotaMemberRow[]
+  excluded_hidden_count?: number
   idle_pool: TeamQuotaIdlePoolSummary
   pending_incoming: TeamQuotaTransfer[]
   transfers: TeamQuotaTransfer[]
@@ -177,8 +277,28 @@ export interface UpdateTeamQuotaSharePrefPayload {
   reserve_pct: number
 }
 
-export async function getOverview(): Promise<TeamQuotaOverviewResponse> {
-  const { data } = await apiClient.get<TeamQuotaOverviewResponse>('/user/team-quota/overview')
+export async function getOverview(includeExcluded = false): Promise<TeamQuotaOverviewResponse> {
+  const { data } = await apiClient.get<TeamQuotaOverviewResponse>('/user/team-quota/overview', {
+    params: includeExcluded ? { include_excluded: true } : undefined
+  })
+  return data
+}
+
+export async function getUsageWindow(
+  window: TeamQuotaUsageWindow = 'reset',
+  includeExcluded = false
+): Promise<TeamQuotaUsageWindowResponse> {
+  const { data } = await apiClient.get<TeamQuotaUsageWindowResponse>('/user/team-quota/usage', {
+    params: {
+      window,
+      ...(includeExcluded ? { include_excluded: true } : {})
+    }
+  })
+  return data
+}
+
+export async function recordResetWish(): Promise<TeamQuotaResetWishState> {
+  const { data } = await apiClient.post<TeamQuotaResetWishState>('/user/team-quota/reset-wish')
   return data
 }
 
@@ -206,6 +326,8 @@ export async function updateSharePreference(payload: UpdateTeamQuotaSharePrefPay
 
 export const teamQuotaAPI = {
   getOverview,
+  getUsageWindow,
+  recordResetWish,
   refresh,
   createTransfer,
   respondTransfer,

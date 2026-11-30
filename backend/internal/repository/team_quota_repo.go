@@ -239,6 +239,46 @@ GROUP BY ul.user_id, model_name`
 	return out, rows.Err()
 }
 
+func (r *teamQuotaRepository) QueryUserTrendBuckets(ctx context.Context, accountID int64, from, to time.Time, granularity string) ([]service.TeamQuotaTrendBucketRow, error) {
+	if r == nil || r.db == nil {
+		return nil, fmt.Errorf("team quota repository db is nil")
+	}
+	unit := "hour"
+	if granularity == "day" {
+		unit = "day"
+	}
+
+	query := fmt.Sprintf(`
+SELECT
+    date_trunc('%s', ul.created_at AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai' AS bucket_ts,
+    ul.user_id,
+    COALESCE(SUM(ul.input_tokens + ul.output_tokens + ul.cache_creation_tokens + ul.cache_read_tokens), 0) AS total_tokens,
+    COALESCE(SUM(ul.total_cost), 0) AS sum_total_cost
+FROM usage_logs ul
+WHERE ul.account_id = $1
+  AND ul.created_at >= $2
+  AND ul.created_at < $3
+  AND ul.actual_cost > 0
+GROUP BY bucket_ts, ul.user_id
+ORDER BY bucket_ts ASC, ul.user_id ASC`, unit)
+
+	rows, err := r.db.QueryContext(ctx, query, accountID, from.UTC(), to.UTC())
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]service.TeamQuotaTrendBucketRow, 0, 128)
+	for rows.Next() {
+		var row service.TeamQuotaTrendBucketRow
+		if err := rows.Scan(&row.Bucket, &row.UserID, &row.Tokens, &row.TotalCost); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
 func (r *teamQuotaRepository) QueryIntervalModelSpend(ctx context.Context, accountID int64, from, to time.Time) ([]service.TeamQuotaIntervalModelSpend, error) {
 	if r == nil || r.db == nil {
 		return nil, fmt.Errorf("team quota repository db is nil")
