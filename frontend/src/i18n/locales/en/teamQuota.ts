@@ -89,6 +89,8 @@ export default {
     summaryCost: 'Standard Cost',
     summaryCpm: 'Avg $/1M',
     trendTitle: 'Member Usage Trend',
+    trendChartLine: 'Line',
+    trendChartBar: 'Stacked',
     trendMetricTokens: 'Tokens',
     trendMetricCost: 'Cost (USD)',
     trendGranularityHour: 'Hourly · UTC+8',

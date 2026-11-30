@@ -357,10 +357,12 @@ describe('User TeamQuotaView', () => {
     expect(mockRecordResetWish).toHaveBeenCalledTimes(1)
     expect(wrapper.find('[data-testid="reset-wish-count"]').text()).toContain('3')
 
-    // 3. 汇总卡片、趋势图、隐藏非车队账号提示 & 5 档时间窗切换
+    // 3. 汇总卡片、趋势图（默认折线图，并支持切换堆叠柱状）、隐藏非车队账号提示 & 5 档时间窗切换
     expect(wrapper.find('[data-testid="usage-summary-cards"]').text()).toContain('$300.00')
     expect(wrapper.find('[data-testid="usage-summary-cards"]').text()).toContain('$150.00')
-    expect(wrapper.find('[data-testid="team-quota-trend-chart"] svg').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="trend-line-layer"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="trend-type-bar"]').trigger('click')
+    expect(wrapper.find('[data-testid="trend-bar-layer"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="excluded-hidden-hint"]').text()).toContain('1')
 
     await wrapper.find('[data-testid="usage-window-7d"]').trigger('click')

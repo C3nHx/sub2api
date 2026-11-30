@@ -89,6 +89,8 @@ export default {
     summaryCost: '标准费用',
     summaryCpm: '均价 $/1M',
     trendTitle: '成员用量趋势',
+    trendChartLine: '折线',
+    trendChartBar: '堆叠',
     trendMetricTokens: 'Tokens',
     trendMetricCost: '费用 (USD)',
     trendGranularityHour: '按小时 · 北京时间',
