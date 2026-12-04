@@ -340,7 +340,8 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PluginTransport(
 				require.Equal(t, false, upstream.writes[0]["generate"])
 				require.Equal(t, "resp_prewarm", upstream.writes[1]["previous_response_id"])
 				require.Equal(t, "resp_first", upstream.writes[2]["previous_response_id"])
-				require.Equal(t, "second", upstream.writes[2]["input"])
+				// 上游 #9173 会将 Codex WS 字符串 input 归一化为单元素 user message 列表。
+				require.Equal(t, []any{map[string]any{"type": "message", "role": "user", "content": "second"}}, upstream.writes[2]["input"])
 				return
 			}
 			require.Zero(t, dialer.DialCount())
@@ -410,7 +411,8 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_FingerprintAndWi
 			require.Equal(t, "second", gjson.Get(secondMetadata, "sandbox").String())
 			thirdFrame := requestToJSONString(second.writes[1])
 			require.False(t, gjson.Get(thirdFrame, "previous_response_id").Exists())
-			require.Equal(t, "three", gjson.Get(thirdFrame, "input").String())
+			// 上游 #9173 会将 Codex WS 字符串 input 归一化为单元素 user message 列表。
+			require.JSONEq(t, `[{"type":"message","role":"user","content":"three"}]`, gjson.Get(thirdFrame, "input").Raw)
 			if mode == codexFingerprintSession || mode == codexFingerprintFull {
 				require.NotEqual(t, "client-turn-1", gjson.Get(firstMetadata, "turn_id").String())
 				require.Positive(t, gjson.Get(firstMetadata, "turn_started_at_unix_ms").Int())
@@ -4075,7 +4077,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PreviousResponse
 		return message
 	}
 
-	writeMessage(`{"type":"response.create","model":"gpt-5.1","stream":false,"previous_response_id":"resp_seed_anchor","input":[{"type":"input_text","text":"hello"}]}`)
+	writeMessage(`{"type":"response.create","model":"gpt-5.1","stream":false,"input":[{"type":"input_text","text":"hello"}]}`)
 	firstTurn := readMessage()
 	require.Equal(t, "resp_turn_prev_recover_1", gjson.GetBytes(firstTurn, "response.id").String())
 

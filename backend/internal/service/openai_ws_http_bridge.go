@@ -99,13 +99,6 @@ func (s *OpenAIGatewayService) openAIWSHTTPBridgeEnabled() bool {
 	return s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.HTTPBridgeEnabled
 }
 
-func (s *OpenAIGatewayService) openAIWSHTTPBridgeThresholdBytes() int64 {
-	if s == nil || s.cfg == nil || s.cfg.Gateway.OpenAIWS.HTTPBridgeThresholdBytes <= 0 {
-		return openAIWSHTTPBridgeThresholdBytesDefault
-	}
-	return s.cfg.Gateway.OpenAIWS.HTTPBridgeThresholdBytes
-}
-
 func (s *OpenAIGatewayService) shouldBridgeOpenAIWSHTTP(account *Account, payloadBytes int, previousResponseID string) bool {
 	if account != nil && account.Platform == PlatformGrok {
 		return true
@@ -116,7 +109,7 @@ func (s *OpenAIGatewayService) shouldBridgeOpenAIWSHTTP(account *Account, payloa
 	if strings.TrimSpace(previousResponseID) != "" {
 		return false
 	}
-	threshold := s.openAIWSHTTPBridgeThresholdBytes()
+	threshold, _ := s.openAIWSHTTPBridgeThreshold(account)
 	return threshold > 0 && int64(payloadBytes) >= threshold
 }
 
@@ -124,7 +117,10 @@ func (s *OpenAIGatewayService) shouldBridgeOpenAIWSPassthroughFirstMessage(accou
 	if account != nil && account.Platform == PlatformGrok {
 		return true
 	}
-	if !s.openAIWSHTTPBridgeEnabled() || int64(len(payload)) < s.openAIWSHTTPBridgeThresholdBytes() {
+	if !s.openAIWSHTTPBridgeEnabled() {
+		return false
+	}
+	if threshold, _ := s.openAIWSHTTPBridgeThreshold(account); int64(len(payload)) < threshold {
 		return false
 	}
 	if !json.Valid(payload) {
@@ -292,41 +288,112 @@ func buildOpenAIWSHTTPBridgePrewarmEvents(model string) (string, [][]byte, error
 	return responseID, [][]byte{created, completed}, nil
 }
 
+// openAIWSReplayCollector 收集完整输出项并保持响应顺序，同时支持可选的内存预算限制。
 type openAIWSReplayCollector struct {
-	items []openAIWSReplayItem
-	seen  map[string]struct{}
+	items    []openAIWSReplayItem
+	seen     map[string]int
+	reserve  func(int) bool
+	disabled bool
+	overflow bool
 }
 
 type openAIWSReplayItem struct {
 	index int
+	key   string
 	raw   json.RawMessage
 }
 
+func (c *openAIWSReplayCollector) markOverflow() {
+	c.overflow = true
+	c.items = nil
+	c.seen = nil
+}
+
+func parseOpenAIWSReplayItem(item gjson.Result) (raw string, key string, ok bool) {
+	if !item.Exists() || item.Type != gjson.JSON {
+		return "", "", false
+	}
+	raw = strings.TrimSpace(item.Raw)
+	if raw == "" || !strings.HasPrefix(raw, "{") || strings.TrimSpace(item.Get("type").String()) == "" {
+		return "", "", false
+	}
+	key = strings.TrimSpace(item.Get("id").String())
+	if key == "" {
+		key = raw
+		if callID := strings.TrimSpace(item.Get("call_id").String()); callID != "" {
+			key = item.Get("type").String() + ":" + callID
+		}
+	}
+	return raw, key, true
+}
+
 func (c *openAIWSReplayCollector) AddEvent(eventType string, message []byte) {
+	if c.disabled || c.overflow {
+		return
+	}
+	body := openAIWSPayloadStringView(message)
 	switch strings.TrimSpace(eventType) {
 	case "response.output_item.done":
 		index := math.MaxInt
-		if value := gjson.GetBytes(message, "output_index"); value.Type == gjson.Number && value.Int() >= 0 && value.Int() < math.MaxInt {
+		if value := gjson.Get(body, "output_index"); value.Type == gjson.Number && value.Int() >= 0 && value.Int() < math.MaxInt {
 			index = int(value.Int())
 		}
-		c.addItem(gjson.GetBytes(message, "item"), index)
+		c.addItem(gjson.Get(body, "item"), index)
 	case "response.completed", "response.done", "response.incomplete":
-		output := gjson.GetBytes(message, "response.output")
+		output := gjson.Get(body, "response.output")
 		if !output.IsArray() {
 			return
 		}
-		// The final output array is in response order even if items finish out of order.
-		var completed openAIWSReplayCollector
-		for index, item := range output.Array() {
-			completed.addItem(item, index)
-		}
-		if len(completed.items) == 0 {
+		// 终态 output 数组严格按响应顺序排列；已收集项直接复用，避免重复扣减历史预算。
+		var reordered []openAIWSReplayItem
+		var reorderedSeen map[string]int
+		index := 0
+		output.ForEach(func(_, item gjson.Result) bool {
+			currentIndex := index
+			index++
+			raw, key, ok := parseOpenAIWSReplayItem(item)
+			if !ok {
+				return true
+			}
+			if _, exists := reorderedSeen[key]; exists {
+				return true
+			}
+			if reorderedSeen == nil {
+				reorderedSeen = make(map[string]int, len(c.items))
+			}
+			if oldIdx, exists := c.seen[key]; exists {
+				prev := c.items[oldIdx]
+				prev.index = currentIndex
+				reorderedSeen[prev.key] = len(reordered)
+				reordered = append(reordered, prev)
+				return true
+			}
+			if c.reserve != nil && !c.reserve(len(raw)+responsesWSBridgeHistoryItemOverhead+len(key)) {
+				c.markOverflow()
+				return false
+			}
+			// 流式写入可能复用事件缓冲区，key 与 raw 均独立持有副本。
+			ownedKey := strings.Clone(key)
+			reorderedSeen[ownedKey] = len(reordered)
+			reordered = append(reordered, openAIWSReplayItem{
+				index: currentIndex,
+				key:   ownedKey,
+				raw:   json.RawMessage(raw),
+			})
+			return true
+		})
+		if c.overflow || len(reordered) == 0 {
 			return
 		}
 		for _, item := range c.items {
-			completed.addItem(gjson.ParseBytes(item.raw), item.index)
+			if _, exists := reorderedSeen[item.key]; exists {
+				continue
+			}
+			reorderedSeen[item.key] = len(reordered)
+			reordered = append(reordered, item)
 		}
-		*c = completed
+		c.items = reordered
+		c.seen = reorderedSeen
 	}
 }
 
@@ -345,28 +412,30 @@ func (c *openAIWSReplayCollector) AllItems() []json.RawMessage {
 }
 
 func (c *openAIWSReplayCollector) addItem(item gjson.Result, index int) {
-	if !item.Exists() || item.Type != gjson.JSON {
+	if c.overflow {
 		return
 	}
-	raw := strings.TrimSpace(item.Raw)
-	if raw == "" || !strings.HasPrefix(raw, "{") || strings.TrimSpace(item.Get("type").String()) == "" {
+	raw, key, ok := parseOpenAIWSReplayItem(item)
+	if !ok {
 		return
 	}
-	key := strings.TrimSpace(item.Get("id").String())
-	if key == "" {
-		key = raw
-		if callID := strings.TrimSpace(item.Get("call_id").String()); callID != "" {
-			key = item.Get("type").String() + ":" + callID
-		}
+	if _, exists := c.seen[key]; exists {
+		return
+	}
+	if c.reserve != nil && !c.reserve(len(raw)+responsesWSBridgeHistoryItemOverhead+len(key)) {
+		c.markOverflow()
+		return
 	}
 	if c.seen == nil {
-		c.seen = make(map[string]struct{})
+		c.seen = make(map[string]int)
 	}
-	if _, ok := c.seen[key]; ok {
-		return
-	}
-	c.seen[key] = struct{}{}
-	c.items = append(c.items, openAIWSReplayItem{index: index, raw: json.RawMessage(raw)})
+	ownedKey := strings.Clone(key)
+	c.seen[ownedKey] = len(c.items)
+	c.items = append(c.items, openAIWSReplayItem{
+		index: index,
+		key:   ownedKey,
+		raw:   json.RawMessage(raw),
+	})
 }
 
 func buildOpenAIWSHTTPBridgeErrorEvent(statusCode int, message string) []byte {
@@ -452,6 +521,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	imageInputSize string,
 	grokCacheIdentity string,
 	turn int,
+	replayCollector *openAIWSReplayCollector,
 	writeClientMessage func([]byte) error,
 ) (*OpenAIForwardResult, error) {
 	if s == nil {
@@ -682,7 +752,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	eventCount := 0
 	tokenEventCount := 0
 	terminalEventCount := 0
-	replayCollector := &openAIWSReplayCollector{}
+	if replayCollector == nil {
+		replayCollector = &openAIWSReplayCollector{}
+	}
 	firstEventType := ""
 	lastEventType := ""
 	upstreamTerminalEvent := ""
@@ -933,6 +1005,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if eventType == "error" || eventType == "response.failed" {
 			if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(clientMessage); changed {
 				clientMessage = rewritten
+			}
+			if stripped, ok := stripOpenAISafetyReviewDetailsForClient(clientMessage); ok {
+				clientMessage = stripped
 			}
 		}
 		if !clientDisconnected && !suppressClientMessage {
