@@ -1308,7 +1308,8 @@
                   </span>
                   <span
                     v-if="overview.fit.global_r2 != null"
-                    class="inline-flex rounded-full bg-emerald-500/15 px-3 py-0.5 font-mono text-xs font-bold text-emerald-700 dark:bg-emerald-400/20 dark:text-emerald-300"
+                    class="inline-flex rounded-full px-3 py-0.5 font-mono text-xs font-bold"
+                    :class="r2BadgeClass(overview.fit.global_r2)"
                   >
                     {{ t('teamQuota.fit.globalR2') }}: {{ overview.fit.global_r2.toFixed(4) }}
                   </span>
@@ -2017,6 +2018,12 @@ function fitConfidenceLabel(conf: string): string {
     default:
       return t('teamQuota.fit.confLow')
   }
+}
+
+function r2BadgeClass(r2: number): string {
+  if (r2 >= 0.8) return 'bg-emerald-500/15 text-emerald-700 dark:bg-emerald-400/20 dark:text-emerald-300'
+  if (r2 >= 0.5) return 'bg-amber-500/15 text-amber-700 dark:bg-amber-400/20 dark:text-amber-300'
+  return 'bg-rose-500/15 text-rose-700 dark:bg-rose-400/20 dark:text-rose-300'
 }
 
 function confidenceClass(conf: string): string {

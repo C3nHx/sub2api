@@ -31,17 +31,18 @@ func notifyTeamQuotaUsageSnapshot(accountID int64, updates map[string]any) {
 }
 
 type teamQuotaEvalSnapshot struct {
-	Config         TeamQuotaConfig
-	Account        *TeamQuotaAccountView
-	MembersByID    map[int64]*TeamQuotaMemberRow
-	MembersOrdered []TeamQuotaMemberRow
-	IdlePool       TeamQuotaIdlePoolSummary
-	EffectiveMap   map[string]float64
-	Fit            *TeamQuotaFitReport
-	Transfers      []TeamQuotaTransfer
-	LoansToRepay   []TeamQuotaTransfer
-	PrevCycleKey   string
-	ComputedAt     time.Time
+	Config                TeamQuotaConfig
+	Account               *TeamQuotaAccountView
+	MembersByID           map[int64]*TeamQuotaMemberRow
+	MembersOrdered        []TeamQuotaMemberRow
+	IdlePool              TeamQuotaIdlePoolSummary
+	EffectiveMap          map[string]float64
+	CycleCalibrationScale float64
+	Fit                   *TeamQuotaFitReport
+	Transfers             []TeamQuotaTransfer
+	LoansToRepay          []TeamQuotaTransfer
+	PrevCycleKey          string
+	ComputedAt            time.Time
 }
 
 // TeamQuotaService 实现原位内生的车队额度服务：
@@ -1048,13 +1049,73 @@ func (s *TeamQuotaService) buildEvalSnapshotFresh(ctx context.Context) (*teamQuo
 		accView.Reset7dAt.After(now) &&
 		accView.Reset7dAt.Sub(now) <= time.Duration(cfg.TailReleaseHours)*time.Hour
 
+	// 第一遍：按生效模型系数计算所有活跃用户的原始预估消耗（含被排除账号，因它们同样消耗上游 7d 额度）
+	rawUserUsed := make([]float64, len(users))
+	rawModelPcts := make([][]float64, len(users))
+	var totalRawUsed, totalPaidSpend float64
+	for idx, u := range users {
+		rows := cycleByUser[u.ID]
+		mPcts := make([]float64, len(rows))
+		var uRaw float64
+		for j, mu := range rows {
+			mName := strings.ToLower(strings.TrimSpace(mu.Model))
+			isProt := cfg.IsProtectedModel(mName)
+			weight := cfg.FallbackPctPerUSD
+			if isProt {
+				weight = 0
+			} else if w, ok := effectiveWeights[mName]; ok {
+				weight = w
+			}
+			rawPct := mu.TotalCost * weight
+			mPcts[j] = rawPct
+			uRaw += rawPct
+			if !isProt && mu.TotalCost > 0 {
+				totalPaidSpend += mu.TotalCost
+			}
+		}
+		rawUserUsed[idx] = uRaw
+		rawModelPcts[idx] = mPcts
+		totalRawUsed += uRaw
+	}
+
+	// 新纪元尚无有效多点拟合样本时，用本周期付费消耗与真实 7d 进度补齐「100% 约合」估算（拷贝避免污染 fitCache）
+	if fitReport != nil && fitReport.EstimatedFullCycleUSD <= 0 &&
+		accView != nil && accView.Window7dValid && accView.Used7dPercent >= 1.0 && totalPaidSpend > 0 {
+		copied := *fitReport
+		copied.EstimatedFullCycleUSD = teamQuotaRoundTo(totalPaidSpend/(accView.Used7dPercent/100.0), 2)
+		fitReport = &copied
+	}
+
+	// 周期守恒校准：保留模型相对消耗权重比，将本周期所有成员的预估占比精确锚定到上游真实 7d 已用百分比，
+	// 确保 ∑ 个人已用 == 7d 实际已用、100% - ∑ 个人已用 == 7d 剩余额度。
+	calibrationScale := 1.0
+	calibratedUserUsed := make([]float64, len(users))
+	if accView != nil && accView.Window7dValid && totalRawUsed > 0 {
+		if accView.Used7dPercent > 0 {
+			calibrationScale = accView.Used7dPercent / totalRawUsed
+			calibratedUserUsed = distributeRoundedPercentages(rawUserUsed, accView.Used7dPercent)
+		} else if totalRawUsed >= 1.0 {
+			// 上游整数进度仍为 0% 时，避免兜底系数估算超过 1%
+			calibrationScale = 0.9 / totalRawUsed
+			calibratedUserUsed = distributeRoundedPercentages(rawUserUsed, 0.9)
+		} else {
+			for idx, v := range rawUserUsed {
+				calibratedUserUsed[idx] = teamQuotaRoundTo(v, 2)
+			}
+		}
+	} else {
+		for idx, v := range rawUserUsed {
+			calibratedUserUsed[idx] = teamQuotaRoundTo(v, 2)
+		}
+	}
+
 	members := make([]TeamQuotaMemberRow, 0, len(users))
 	membersByID := make(map[int64]*TeamQuotaMemberRow, len(users))
 
 	var totalIdlePool, totalOverCapUsage float64
 	sharingMembers := 0
 
-	for _, u := range users {
+	for idx, u := range users {
 		_, isExcluded := excludedSet[u.ID]
 		baseShare := 0.0
 		if !isExcluded {
@@ -1069,21 +1130,23 @@ func (s *TeamQuotaService) buildEvalSnapshotFresh(ctx context.Context) (*teamQuo
 		carry := loanCarryover[u.ID]
 		effectiveLimit := math.Max(0, baseShare+netT+carry)
 
-		var cycleUsedPct, cycleCost float64
+		cycleUsedPct := calibratedUserUsed[idx]
+		var cycleCost float64
 		var cycleReqs, cycleToks int64
-		models := make([]TeamQuotaModelBreakdown, 0, len(cycleByUser[u.ID]))
+		userRows := cycleByUser[u.ID]
+		models := make([]TeamQuotaModelBreakdown, 0, len(userRows))
+		var calibratedModels []float64
+		if cycleUsedPct > 0 && len(userRows) > 0 {
+			calibratedModels = distributeRoundedPercentages(rawModelPcts[idx], cycleUsedPct)
+		}
 
-		for _, mu := range cycleByUser[u.ID] {
+		for j, mu := range userRows {
 			mName := strings.ToLower(strings.TrimSpace(mu.Model))
 			isProt := cfg.IsProtectedModel(mName)
-			weight := cfg.FallbackPctPerUSD
-			if isProt {
-				weight = 0
-			} else if w, ok := effectiveWeights[mName]; ok {
-				weight = w
+			estPct := 0.0
+			if !isProt && j < len(calibratedModels) {
+				estPct = calibratedModels[j]
 			}
-			estPct := mu.TotalCost * weight
-			cycleUsedPct += estPct
 			cycleCost += mu.TotalCost
 			cycleReqs += mu.Requests
 			cycleToks += mu.Tokens
@@ -1092,7 +1155,7 @@ func (s *TeamQuotaService) buildEvalSnapshotFresh(ctx context.Context) (*teamQuo
 				Requests:     mu.Requests,
 				Tokens:       mu.Tokens,
 				TotalCost:    teamQuotaRoundTo(mu.TotalCost, 4),
-				EstimatedPct: teamQuotaRoundTo(estPct, 2),
+				EstimatedPct: estPct,
 				Protected:    isProt,
 			})
 		}
@@ -1216,17 +1279,18 @@ func (s *TeamQuotaService) buildEvalSnapshotFresh(ctx context.Context) (*teamQuo
 	}
 
 	snap := &teamQuotaEvalSnapshot{
-		Config:         cfg,
-		Account:        accView,
-		MembersByID:    membersByID,
-		MembersOrdered: members,
-		IdlePool:       idlePool,
-		EffectiveMap:   effectiveWeights,
-		Fit:            fitReport,
-		Transfers:      transfers,
-		LoansToRepay:   loansToRepay,
-		PrevCycleKey:   prevCycleKey,
-		ComputedAt:     now,
+		Config:                cfg,
+		Account:               accView,
+		MembersByID:           membersByID,
+		MembersOrdered:        members,
+		IdlePool:              idlePool,
+		EffectiveMap:          effectiveWeights,
+		CycleCalibrationScale: calibrationScale,
+		Fit:                   fitReport,
+		Transfers:             transfers,
+		LoansToRepay:          loansToRepay,
+		PrevCycleKey:          prevCycleKey,
+		ComputedAt:            now,
 	}
 
 	s.mu.Lock()
@@ -1283,14 +1347,37 @@ func (s *TeamQuotaService) recordSampleFromAccountView(ctx context.Context, cfg 
 		return
 	}
 	now := s.now()
+	// 窗口已过期（now >= Reset7dAt）时，buildCodexUsageProgressFromExtra 会把 Utilization 归零但仍保留旧 ResetAt；
+	// 绝不能把该 0% 脏样本写入已结束的旧周期末尾，否则会清空旧周期的 end_pct 与 100% 容量推算。
+	if !view.Reset7dAt.After(now) {
+		return
+	}
+
 	latest, err := s.repo.GetLatestSample(ctx, view.ID, cfg.CurrentEpoch)
 	if err != nil {
 		return
 	}
+
+	// 优先使用快照本身的观测时间，避免复用陈旧缓存时写入虚假的 now 时间戳
+	observedAt := now
+	if view.UpdatedAt != nil && !view.UpdatedAt.IsZero() && !view.UpdatedAt.After(now) && now.Sub(*view.UpdatedAt) < teamQuotaCycleDuration {
+		if latest == nil || !view.UpdatedAt.Before(latest.ObservedAt) {
+			observedAt = view.UpdatedAt.UTC()
+		}
+	}
+
 	if latest != nil {
-		sameCycle := latest.CycleKey == view.CycleKey
+		sameCycle := latest.CycleKey == view.CycleKey ||
+			(!latest.ResetAt.IsZero() && absDuration(view.Reset7dAt.Sub(latest.ResetAt)) <= teamQuotaCycleMergeTolerance)
 		pctDiff := math.Abs(latest.UsedPercent - view.Used7dPercent)
-		elapsed := now.Sub(latest.ObservedAt)
+		elapsed := observedAt.Sub(latest.ObservedAt)
+		// 同周期内忽略并发流式旧响应头导致的瞬时小幅回退（如 31% -> 30%），仅放行真实的重置卡清零骤降（>=10% 降至 <=5%）
+		if sameCycle && view.Used7dPercent < latest.UsedPercent-0.05 {
+			isLikelyReset := latest.UsedPercent >= 10.0 && view.Used7dPercent <= 5.0 && (latest.UsedPercent-view.Used7dPercent) >= 10.0
+			if !isLikelyReset {
+				return
+			}
+		}
 		// 同周期且额度无变化（<0.1%）且距上次采样不足 15 分钟则跳过，控制样本密度
 		if sameCycle && pctDiff < 0.1 && elapsed < teamQuotaSampleMinElapsedWithoutDiff {
 			return
@@ -1305,7 +1392,7 @@ func (s *TeamQuotaService) recordSampleFromAccountView(ctx context.Context, cfg 
 		UsedPercent:   view.Used7dPercent,
 		WindowMinutes: view.Window7dMinutes,
 		PlanType:      view.PlanType,
-		ObservedAt:    now,
+		ObservedAt:    observedAt,
 	}
 	if err := s.repo.InsertSample(ctx, sample); err == nil {
 		s.invalidateCaches()

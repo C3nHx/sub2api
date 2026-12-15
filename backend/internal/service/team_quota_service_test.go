@@ -306,6 +306,8 @@ func TestTeamQuotaFitRollingNNLSAndWindowGuard(t *testing.T) {
 	require.Equal(t, 1, report.TotalCyclesInEpoch, "24h window sample must not create a cycle")
 	require.NotNil(t, report.GlobalR2)
 	require.Greater(t, *report.GlobalR2, 0.99)
+	// 推算 100% 价值仅按付费模型消费计算（$450 / 37.2% ≈ $1209.68），不得把保底模型 gpt-6-luna($370) 混入虚高
+	require.InDelta(t, 1209.68, report.EstimatedFullCycleUSD, 0.5)
 
 	byModel := make(map[string]TeamQuotaFitModelResult)
 	for _, m := range report.Models {
@@ -345,7 +347,7 @@ func TestTeamQuotaProgressiveModesTransfersAndAutoRepay(t *testing.T) {
 				Status:      StatusActive,
 				Schedulable: true,
 				Extra: map[string]any{
-					"codex_7d_used_percent":   68.0,
+					"codex_7d_used_percent":   64.0,
 					"codex_7d_window_minutes": 10080,
 					"codex_7d_reset_at":       resetAt.Format(time.RFC3339),
 					"codex_usage_updated_at":  now.Format(time.RFC3339),
@@ -355,10 +357,12 @@ func TestTeamQuotaProgressiveModesTransfersAndAutoRepay(t *testing.T) {
 	}
 	settingRepo := newMemTeamQuotaSettingRepo()
 	repo := newMemTeamQuotaRepo(users)
-	// 默认兜底权重 0.08 %/USD：Alice 花 $275 -> 22.0%（超 20% 均分线）；Bob 花 $50 -> 4.0%
+	// 默认兜底权重 0.08 %/USD：Alice $275(22%) + Bob $125(10%) + Carol $0(0%) + Dave $200(16%) + Eve $200(16%) = 64%
 	repo.usage = []TeamQuotaUserModelUsage{
 		{UserID: 1, Model: "gpt-6.2-astra", Requests: 30, Tokens: 100000, TotalCost: 275.0, ActualCost: 275.0},
-		{UserID: 2, Model: "gpt-6.2-astra", Requests: 10, Tokens: 20000, TotalCost: 50.0, ActualCost: 50.0},
+		{UserID: 2, Model: "gpt-6.2-astra", Requests: 10, Tokens: 20000, TotalCost: 125.0, ActualCost: 125.0},
+		{UserID: 4, Model: "gpt-6.2-astra", Requests: 20, Tokens: 60000, TotalCost: 200.0, ActualCost: 200.0},
+		{UserID: 5, Model: "gpt-6.2-astra", Requests: 20, Tokens: 60000, TotalCost: 200.0, ActualCost: 200.0},
 	}
 
 	svc := NewTeamQuotaService(settingRepo, accRepo, nil, repo)
@@ -409,8 +413,9 @@ func TestTeamQuotaProgressiveModesTransfersAndAutoRepay(t *testing.T) {
 	require.True(t, decAliceAfterBorrow.Allowed, "Alice should be allowed after borrowing 5% from Bob")
 	require.InDelta(t, 25.0, decAliceAfterBorrow.UserEffectivePct, 0.01)
 
-	// 4. 测试闲置共享池：Alice 花到 $350 (28% > 25%) 再次被拦；Carol 开启闲置共享（保留 5%，贡献 15%）后立即放行！
+	// 4. 测试闲置共享池：Alice 花到 $350 (28% > 25%，全站 70%) 再次被拦；Carol 开启闲置共享（保留 5%，贡献 15%）后立即放行！
 	repo.usage[0].TotalCost = 350.0
+	accRepo.accounts[0].Extra["codex_7d_used_percent"] = 70.0
 	svc.invalidateEvalCacheOnly()
 	decAliceOver25, _ := svc.CheckRequestAdmission(ctx, 1, PlatformOpenAI, "gpt-6.2-astra")
 	require.False(t, decAliceOver25.Allowed)
@@ -616,4 +621,284 @@ func TestTeamQuotaResetCreditsWishAnalyticsAndExcludedHiding(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, ovNext.ResetWish.Count)
 	require.False(t, ovNext.ResetWish.MyWished)
+}
+
+func TestTeamQuotaMemberSumReconcilesWithAccountRemaining(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	resetAt := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+
+	users := []TeamQuotaMemberUser{
+		{ID: 1, Email: "alice@example.com", Username: "Alice", Role: RoleAdmin, Status: StatusActive},
+		{ID: 2, Email: "bob@example.com", Username: "Bob", Role: RoleUser, Status: StatusActive},
+		{ID: 3, Email: "carol@example.com", Username: "Carol", Role: RoleUser, Status: StatusActive},
+		{ID: 4, Email: "dave@example.com", Username: "Dave", Role: RoleUser, Status: StatusActive},
+	}
+
+	// 上游真实 7d 已用 42.5%（剩余 57.5%），但仅靠默认 0.08 兜底系数算出来是 $1700*0.08=136%（严重偏离）
+	accRepo := &memTeamQuotaAccountRepo{
+		accounts: []Account{
+			{
+				ID:          17,
+				Name:        "Pro 200",
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeOAuth,
+				Status:      StatusActive,
+				Schedulable: true,
+				Extra: map[string]any{
+					"chatgpt_plan_type":       "pro",
+					"codex_7d_used_percent":   42.5,
+					"codex_7d_window_minutes": 10080,
+					"codex_7d_reset_at":       resetAt.Format(time.RFC3339),
+					"codex_usage_updated_at":  now.Format(time.RFC3339),
+				},
+			},
+		},
+	}
+	settingRepo := newMemTeamQuotaSettingRepo()
+	repo := newMemTeamQuotaRepo(users)
+	// 手动配置模型相对权重 2:1（astra=0.10, sol=0.05），保底 luna=0，测试守恒校准既守恒又保留相对比例
+	svc := NewTeamQuotaService(settingRepo, accRepo, nil, repo)
+	svc.nowFn = func() time.Time { return now }
+	_, err := svc.UpdateAdminConfig(ctx, 1, UpdateTeamQuotaConfigInput{
+		ModelWeightsOverride: map[string]float64{
+			"gpt-6.2-astra": 0.10,
+			"gpt-6.2-sol":   0.05,
+		},
+	})
+	require.NoError(t, err)
+
+	// Alice: astra $100 (raw 10) + sol $100 (raw 5) + luna $500 (0) => raw 15
+	// Bob:   astra $100 (raw 10) => raw 10
+	// Carol: sol   $200 (raw 10) => raw 10
+	// Dave:  astra $50  (raw 5)  => raw 5
+	// 原始总计 = 40，校准到真实 42.5% 后：
+	// Alice = 15.94, Bob = 10.62/10.63, Carol = 10.62/10.63, Dave = 5.31 -> 精确和为 42.50%
+	// 且 4 位成员均未超 25% 上限，因此 ∑ RemainingPct 必须精确等于 57.50% == Remaining7dPercent！
+	repo.usage = []TeamQuotaUserModelUsage{
+		{UserID: 1, Model: "gpt-6.2-astra", Requests: 10, Tokens: 100000, TotalCost: 100, ActualCost: 100},
+		{UserID: 1, Model: "gpt-6.2-sol", Requests: 10, Tokens: 100000, TotalCost: 100, ActualCost: 100},
+		{UserID: 1, Model: "gpt-6-luna", Requests: 50, Tokens: 500000, TotalCost: 500, ActualCost: 500},
+		{UserID: 2, Model: "gpt-6.2-astra", Requests: 10, Tokens: 100000, TotalCost: 100, ActualCost: 100},
+		{UserID: 3, Model: "gpt-6.2-sol", Requests: 20, Tokens: 200000, TotalCost: 200, ActualCost: 200},
+		{UserID: 4, Model: "gpt-6.2-astra", Requests: 5, Tokens: 50000, TotalCost: 50, ActualCost: 50},
+	}
+	svc.invalidateCaches()
+
+	ov, err := svc.GetOverview(ctx, 1, true)
+	require.NoError(t, err)
+	require.NotNil(t, ov.Account)
+	require.InDelta(t, 42.5, ov.Account.Used7dPercent, 0.001)
+	require.InDelta(t, 57.5, ov.Account.Remaining7dPercent, 0.001)
+
+	var sumUsed, sumRemain float64
+	byUID := make(map[int64]TeamQuotaMemberRow)
+	for _, m := range ov.Members {
+		sumUsed += m.CycleUsedPct
+		sumRemain += m.RemainingPct
+		byUID[m.UserID] = m
+		var modelSum float64
+		for _, mb := range m.Models {
+			if mb.Protected {
+				require.Equal(t, 0.0, mb.EstimatedPct)
+			}
+			modelSum += mb.EstimatedPct
+		}
+		require.InDelta(t, m.CycleUsedPct, modelSum, 0.01, "member %d model breakdown must sum to cycle_used_pct", m.UserID)
+	}
+	require.InDelta(t, 42.5, sumUsed, 0.01, "sum of member cycle_used_pct must equal account used_7d_percent")
+	require.InDelta(t, 57.5, sumRemain, 0.01, "sum of member remaining_pct must equal account remaining_7d_percent")
+	// 验证相对权重 2:1 保持不变：Bob ($100 astra) 与 Carol ($200 sol) 占比相等
+	require.InDelta(t, byUID[2].CycleUsedPct, byUID[3].CycleUsedPct, 0.02)
+	// 新纪元 0 样本时也能按本周期付费消费（$550 / 42.5% ≈ $1294.12，不含 luna $500）推算满血容量
+	require.NotNil(t, ov.Fit)
+	require.InDelta(t, 1294.12, ov.Fit.EstimatedFullCycleUSD, 0.5)
+
+	// 验证 GetUsageWindow("reset") 分模型明细同样与成员 cycle_used_pct 严格一致
+	winReset, err := svc.GetUsageWindow(ctx, 1, true, "reset", false)
+	require.NoError(t, err)
+	for _, u := range winReset.Users {
+		var mSum float64
+		for _, mb := range u.Models {
+			mSum += mb.EstimatedPct
+		}
+		require.InDelta(t, u.CycleUsedPct, mSum, 0.01, "reset window model sum must match user cycle_used_pct")
+	}
+}
+
+func TestTeamQuotaFitIgnoresStaleDipsExpiredZerosAndCycleKeyJitter(t *testing.T) {
+	cfg := DefaultTeamQuotaConfig()
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	// 重置时间正好卡在 10 分钟分桶边界 03:05:00 附近，±5 秒抖动产生两个不同 cycle_key
+	resetA := time.Date(2026, 12, 8, 3, 4, 55, 0, time.UTC) // -> 03:00Z
+	resetB := time.Date(2026, 12, 8, 3, 5, 5, 0, time.UTC)  // -> 03:10Z
+	require.NotEqual(t, BuildTeamQuotaCycleKey(resetA), BuildTeamQuotaCycleKey(resetB))
+
+	// 真实权重：gpt-6.2-astra = 0.10 %/USD
+	// 混入：
+	// 1) cycle_key 在 resetA / resetB 间反复横跳；
+	// 2) 并发流式旧头导致 10% -> 9% -> 10% 瞬时回退（期间只有 luna 消费，旧代码会误建假区间并报保底模型漂移）；
+	// 3) 周期过期后被误写入末尾的 0% 脏样本。
+	samples := []TeamQuotaSample{
+		{ID: 1, AccountID: 17, EpochID: 1, CycleKey: BuildTeamQuotaCycleKey(resetA), ResetAt: resetA, UsedPercent: 0, WindowMinutes: 10080, PlanType: "pro", ObservedAt: t0},
+		{ID: 2, AccountID: 17, EpochID: 1, CycleKey: BuildTeamQuotaCycleKey(resetB), ResetAt: resetB, UsedPercent: 10, WindowMinutes: 10080, PlanType: "pro", ObservedAt: t0.Add(2 * time.Hour)},
+		// 瞬时旧头回退 10 -> 9 -> 10
+		{ID: 3, AccountID: 17, EpochID: 1, CycleKey: BuildTeamQuotaCycleKey(resetA), ResetAt: resetA, UsedPercent: 9, WindowMinutes: 10080, PlanType: "pro", ObservedAt: t0.Add(2*time.Hour + 2*time.Minute)},
+		{ID: 4, AccountID: 17, EpochID: 1, CycleKey: BuildTeamQuotaCycleKey(resetB), ResetAt: resetB, UsedPercent: 10, WindowMinutes: 10080, PlanType: "pro", ObservedAt: t0.Add(2*time.Hour + 4*time.Minute)},
+		{ID: 5, AccountID: 17, EpochID: 1, CycleKey: BuildTeamQuotaCycleKey(resetA), ResetAt: resetA, UsedPercent: 25, WindowMinutes: 10080, PlanType: "pro", ObservedAt: t0.Add(5 * time.Hour)},
+		{ID: 6, AccountID: 17, EpochID: 1, CycleKey: BuildTeamQuotaCycleKey(resetB), ResetAt: resetB, UsedPercent: 45, WindowMinutes: 10080, PlanType: "pro", ObservedAt: t0.Add(8 * time.Hour)},
+		// 窗口过期后被误写入的 0% 脏样本
+		{ID: 7, AccountID: 17, EpochID: 1, CycleKey: BuildTeamQuotaCycleKey(resetB), ResetAt: resetB, UsedPercent: 0, WindowMinutes: 10080, PlanType: "pro", ObservedAt: resetB.Add(2 * time.Minute)},
+	}
+
+	// 模拟连续时间轴消费：只在真实上升区间有 astra 消费，在旧头抖动 2h02m~2h04m 期间只有保底 luna 消费
+	type tx struct {
+		at    time.Time
+		model string
+		cost  float64
+	}
+	txs := []tx{
+		{at: t0.Add(1 * time.Hour), model: "gpt-6.2-astra", cost: 100.0},
+		{at: t0.Add(2*time.Hour + 3*time.Minute), model: "gpt-6-luna", cost: 50.0},
+		{at: t0.Add(4 * time.Hour), model: "gpt-6.2-astra", cost: 150.0},
+		{at: t0.Add(7 * time.Hour), model: "gpt-6.2-astra", cost: 200.0},
+	}
+
+	report := ComputeTeamQuotaFitReport(cfg, samples, map[string]float64{"gpt-6.2-astra": 450, "gpt-6-luna": 50}, func(from, to time.Time) ([]TeamQuotaIntervalModelSpend, error) {
+		agg := make(map[string]float64)
+		for _, item := range txs {
+			if !item.at.Before(from) && item.at.Before(to) {
+				agg[item.model] += item.cost
+			}
+		}
+		var out []TeamQuotaIntervalModelSpend
+		for m, c := range agg {
+			out = append(out, TeamQuotaIntervalModelSpend{Model: m, TotalCost: c, Requests: 1})
+		}
+		return out, nil
+	}, resetB.Add(10*time.Minute))
+
+	require.Equal(t, 1, report.TotalCyclesInEpoch, "reset_at jitter across 10m boundary must merge into 1 cycle")
+	require.Empty(t, report.ProtectedModelDriftWarning, "stale dip must not trigger false protected model drift warning")
+	require.Len(t, report.Cycles, 1)
+	require.InDelta(t, 45.0, report.Cycles[0].EndPct, 0.01, "expired trailing 0% sample must be stripped")
+	require.InDelta(t, 1000.0, report.EstimatedFullCycleUSD, 5.0, "full cycle USD must match paid spend / deltaPct")
+	require.NotNil(t, report.GlobalR2)
+	require.Greater(t, *report.GlobalR2, 0.99)
+
+	byModel := make(map[string]TeamQuotaFitModelResult)
+	for _, m := range report.Models {
+		byModel[m.Model] = m
+	}
+	require.InDelta(t, 0.10, byModel["gpt-6.2-astra"].PctPerUSD, 0.002)
+}
+
+func TestTeamQuotaFitDenseIntegerStepsAndPriorShrinkage(t *testing.T) {
+	cfg := DefaultTeamQuotaConfig()
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	resetAt := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	ck := BuildTeamQuotaCycleKey(resetAt)
+
+	// 模拟真实线上每 15 分钟跳 1% 的密集整数采样（共 20% 进度，附带偶发极小额模型和随机量化噪声）
+	samples := []TeamQuotaSample{
+		{ID: 1, AccountID: 17, EpochID: 1, CycleKey: ck, ResetAt: resetAt, UsedPercent: 0, WindowMinutes: 10080, PlanType: "pro", ObservedAt: t0},
+	}
+	type tx struct {
+		at    time.Time
+		model string
+		cost  float64
+	}
+	var txs []tx
+	for step := 1; step <= 20; step++ {
+		at := t0.Add(time.Duration(step) * 15 * time.Minute)
+		samples = append(samples, TeamQuotaSample{
+			ID: int64(step + 1), AccountID: 17, EpochID: 1, CycleKey: ck, ResetAt: resetAt,
+			UsedPercent: float64(step), WindowMinutes: 10080, PlanType: "pro", ObservedAt: at,
+		})
+		// 主力模型每 1% 约 $10（真实 0.10 %/USD），夹杂轻微截断波动
+		cost := 10.0
+		if step%2 == 0 {
+			cost = 10.5
+		} else {
+			cost = 9.5
+		}
+		txs = append(txs, tx{at: at.Add(-5 * time.Minute), model: "gpt-6.2-astra", cost: cost})
+		// 第 5 步偶发一笔 $0.30 小模型，验证不会因极小消费引发系数爆炸或因整周期消耗误判置信度
+		if step == 5 {
+			txs = append(txs, tx{at: at.Add(-3 * time.Minute), model: "gpt-5.2-rare", cost: 0.30})
+		}
+	}
+
+	report := ComputeTeamQuotaFitReport(cfg, samples, map[string]float64{
+		"gpt-6.2-astra": 200.0,
+		"gpt-5.2-rare":  100.0, // 模拟采样前已有 $100 消费，但拟合区间内仅 $0.30
+	}, func(from, to time.Time) ([]TeamQuotaIntervalModelSpend, error) {
+		agg := make(map[string]float64)
+		for _, item := range txs {
+			if !item.at.Before(from) && item.at.Before(to) {
+				agg[item.model] += item.cost
+			}
+		}
+		var out []TeamQuotaIntervalModelSpend
+		for m, c := range agg {
+			out = append(out, TeamQuotaIntervalModelSpend{Model: m, TotalCost: c, Requests: 1})
+		}
+		return out, nil
+	}, t0.Add(6*time.Hour))
+
+	require.NotNil(t, report.GlobalR2, "dense integer 1% steps must still yield a valid R2")
+	require.Greater(t, *report.GlobalR2, 0.90, "R2 must not collapse to negative on constant 1% integer ticks")
+	byModel := make(map[string]TeamQuotaFitModelResult)
+	for _, m := range report.Models {
+		byModel[m.Model] = m
+	}
+	require.InDelta(t, 0.10, byModel["gpt-6.2-astra"].PctPerUSD, 0.005)
+	require.Equal(t, "high", byModel["gpt-6.2-astra"].Confidence)
+	// gpt-5.2-rare 区间内仅出现 1 次且消费 $0.30，必须维持 low/fallback 且拟合值不爆炸
+	require.Equal(t, "low", byModel["gpt-5.2-rare"].Confidence)
+	require.Equal(t, "fallback", byModel["gpt-5.2-rare"].EffectiveSource)
+	require.Less(t, byModel["gpt-5.2-rare"].FittedPctPerUSD, 0.25)
+}
+
+func TestTeamQuotaRecordSampleGuardsExpiredWindowAndMinorDip(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	resetAt := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+
+	settingRepo := newMemTeamQuotaSettingRepo()
+	repo := newMemTeamQuotaRepo(nil)
+	svc := NewTeamQuotaService(settingRepo, &memTeamQuotaAccountRepo{}, nil, repo)
+	svc.nowFn = func() time.Time { return now }
+	cfg := DefaultTeamQuotaConfig()
+	ck := BuildTeamQuotaCycleKey(resetAt)
+
+	// 1. 正常写入 31%
+	svc.recordSampleFromAccountView(ctx, &cfg, &TeamQuotaAccountView{
+		ID: 17, Window7dValid: true, Window7dMinutes: 10080, Reset7dAt: &resetAt, CycleKey: ck, Used7dPercent: 31, UpdatedAt: &now,
+	})
+	require.Len(t, repo.samples, 1)
+
+	// 2. 同周期流式旧头回退至 30% -> 必须被拒绝
+	t1 := now.Add(time.Minute)
+	svc.nowFn = func() time.Time { return t1 }
+	svc.recordSampleFromAccountView(ctx, &cfg, &TeamQuotaAccountView{
+		ID: 17, Window7dValid: true, Window7dMinutes: 10080, Reset7dAt: &resetAt, CycleKey: ck, Used7dPercent: 30, UpdatedAt: &t1,
+	})
+	require.Len(t, repo.samples, 1, "minor backward dip in same cycle must be ignored")
+
+	// 3. 窗口过期后（now >= resetAt）归零快照 -> 必须被拒绝写入旧周期
+	tExpired := resetAt.Add(2 * time.Minute)
+	svc.nowFn = func() time.Time { return tExpired }
+	svc.recordSampleFromAccountView(ctx, &cfg, &TeamQuotaAccountView{
+		ID: 17, Window7dValid: true, Window7dMinutes: 10080, Reset7dAt: &resetAt, CycleKey: ck, Used7dPercent: 0, UpdatedAt: &tExpired,
+	})
+	require.Len(t, repo.samples, 1, "expired window 0% sample must not be written into old cycle")
+
+	// 4. 周期内真实使用重置卡骤降至 0%（仍在 resetAt 之前）-> 正常记录
+	tResetCard := now.Add(2 * time.Hour)
+	svc.nowFn = func() time.Time { return tResetCard }
+	svc.recordSampleFromAccountView(ctx, &cfg, &TeamQuotaAccountView{
+		ID: 17, Window7dValid: true, Window7dMinutes: 10080, Reset7dAt: &resetAt, CycleKey: ck, Used7dPercent: 0, UpdatedAt: &tResetCard,
+	})
+	require.Len(t, repo.samples, 2, "genuine reset-credit drop from 31% to 0% should be recorded")
 }

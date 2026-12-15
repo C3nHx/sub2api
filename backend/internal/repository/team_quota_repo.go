@@ -212,7 +212,7 @@ FROM usage_logs ul
 WHERE ul.account_id = $1
   AND ul.created_at >= $2
   AND ul.created_at < $3
-  AND ul.actual_cost > 0
+  AND (ul.total_cost > 0 OR ul.actual_cost > 0)
 GROUP BY ul.user_id, model_name`
 
 	rows, err := r.db.QueryContext(ctx, query, accountID, from.UTC(), to.UTC())
@@ -258,7 +258,7 @@ FROM usage_logs ul
 WHERE ul.account_id = $1
   AND ul.created_at >= $2
   AND ul.created_at < $3
-  AND ul.actual_cost > 0
+  AND (ul.total_cost > 0 OR ul.actual_cost > 0)
 GROUP BY bucket_ts, ul.user_id
 ORDER BY bucket_ts ASC, ul.user_id ASC`, unit)
 
@@ -293,7 +293,7 @@ FROM usage_logs ul
 WHERE ul.account_id = $1
   AND ul.created_at >= $2
   AND ul.created_at < $3
-  AND ul.actual_cost > 0
+  AND (ul.total_cost > 0 OR ul.actual_cost > 0)
 GROUP BY model_name`
 
 	rows, err := r.db.QueryContext(ctx, query, accountID, from.UTC(), to.UTC())

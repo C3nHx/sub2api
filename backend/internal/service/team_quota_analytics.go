@@ -261,6 +261,11 @@ func (s *TeamQuotaService) GetUsageWindow(
 		TotalUsers: len(visibleMembers),
 	}
 
+	calScale := snap.CycleCalibrationScale
+	if calScale <= 0 || math.IsNaN(calScale) || math.IsInf(calScale, 0) {
+		calScale = 1.0
+	}
+
 	for _, m := range snap.MembersOrdered {
 		vm, ok := visibleMembers[m.UserID]
 		if !ok {
@@ -268,18 +273,37 @@ func (s *TeamQuotaService) GetUsageWindow(
 		}
 		var reqs, toks int64
 		var stdCost, actCost float64
-		models := make([]TeamQuotaWindowModelRow, 0, len(usageByUser[vm.UserID]))
+		userUsageRows := usageByUser[vm.UserID]
+		models := make([]TeamQuotaWindowModelRow, 0, len(userUsageRows))
 
-		for _, mu := range usageByUser[vm.UserID] {
+		rawModelPcts := make([]float64, len(userUsageRows))
+		for j, mu := range userUsageRows {
 			mName := strings.ToLower(strings.TrimSpace(mu.Model))
-			isProt := cfg.IsProtectedModel(mName)
+			if cfg.IsProtectedModel(mName) {
+				continue
+			}
 			weight := cfg.FallbackPctPerUSD
-			if isProt {
-				weight = 0
-			} else if w, ok := snap.EffectiveMap[mName]; ok {
+			if w, exists := snap.EffectiveMap[mName]; exists {
 				weight = w
 			}
-			estPct := mu.TotalCost * weight
+			rawModelPcts[j] = mu.TotalCost * weight
+		}
+		var calibratedResetModels []float64
+		if window == TeamQuotaUsageWindowReset && vm.CycleUsedPct > 0 && len(userUsageRows) > 0 {
+			calibratedResetModels = distributeRoundedPercentages(rawModelPcts, vm.CycleUsedPct)
+		}
+
+		for j, mu := range userUsageRows {
+			mName := strings.ToLower(strings.TrimSpace(mu.Model))
+			isProt := cfg.IsProtectedModel(mName)
+			estPct := 0.0
+			if !isProt {
+				if window == TeamQuotaUsageWindowReset && j < len(calibratedResetModels) {
+					estPct = calibratedResetModels[j]
+				} else {
+					estPct = teamQuotaRoundTo(rawModelPcts[j]*calScale, 2)
+				}
+			}
 			cpm := 0.0
 			if mu.Tokens > 0 {
 				cpm = (mu.TotalCost / float64(mu.Tokens)) * 1_000_000.0
@@ -295,7 +319,7 @@ func (s *TeamQuotaService) GetUsageWindow(
 				StandardCost:         teamQuotaRoundTo(mu.TotalCost, 4),
 				ActualCost:           teamQuotaRoundTo(mu.ActualCost, 4),
 				CostPerMillionTokens: teamQuotaRoundTo(cpm, 4),
-				EstimatedPct:         teamQuotaRoundTo(estPct, 2),
+				EstimatedPct:         estPct,
 				Protected:            isProt,
 			})
 		}
