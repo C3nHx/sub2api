@@ -806,7 +806,7 @@ func (s *UsageHubService) executeUpstreamCodexCall(
 
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
-	agentIdentity := s.quotaService.isAgentIdentityAccount(ctx, accountID)
+	agentIdentity := s.quotaService.quotaCredentialAccount(ctx, accountID).IsOpenAIAgentIdentity()
 
 	var (
 		statusCode int
@@ -1240,10 +1240,10 @@ func sanitizeAuthFileToken(raw string) string {
 
 func extractRawUsageHubAuthIndexString(primary, fallback json.RawMessage) (string, bool) {
 	raw := primary
-	if len(bytesTrimSpace(raw)) == 0 {
+	if len(usageHubTrimSpace(raw)) == 0 {
 		raw = fallback
 	}
-	trimmed := string(bytesTrimSpace(raw))
+	trimmed := string(usageHubTrimSpace(raw))
 	if trimmed == "" || trimmed == "null" {
 		return "", false
 	}
@@ -1256,10 +1256,10 @@ func extractRawUsageHubAuthIndexString(primary, fallback json.RawMessage) (strin
 
 func parseUsageHubAuthIndex(primary, fallback json.RawMessage) (int64, error) {
 	raw := primary
-	if len(bytesTrimSpace(raw)) == 0 {
+	if len(usageHubTrimSpace(raw)) == 0 {
 		raw = fallback
 	}
-	trimmed := string(bytesTrimSpace(raw))
+	trimmed := string(usageHubTrimSpace(raw))
 	if trimmed == "" || trimmed == "null" {
 		return 0, fmt.Errorf("auth_index is required")
 	}
@@ -1284,7 +1284,7 @@ func parseUsageHubAuthIndex(primary, fallback json.RawMessage) (int64, error) {
 	return 0, fmt.Errorf("invalid auth_index")
 }
 
-func bytesTrimSpace(raw []byte) []byte {
+func usageHubTrimSpace(raw []byte) []byte {
 	return []byte(strings.TrimSpace(string(raw)))
 }
 
